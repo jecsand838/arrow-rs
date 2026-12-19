@@ -14,12 +14,12 @@ use arrow_avro::schema::{
 use arrow_avro::writer::format::{AvroBinaryFormat, AvroOcfFormat, AvroSoeFormat};
 use arrow_avro::writer::{AsyncAvroStreamWriter, AsyncAvroWriter, AsyncFileWriter, WriterBuilder};
 use bytes::Bytes;
-use futures::future::BoxFuture;
 use futures::{FutureExt, TryStreamExt};
 use object_store::buffered::{BufReader, BufWriter};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
+use std::future::ready;
 use std::io::Cursor;
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
@@ -274,6 +274,16 @@ async fn cancelled_ocf_block_cannot_be_replayed() -> Result<(), AvroError> {
     Ok(())
 }
 
+#[test]
+fn sink_futures_are_send() {
+    fn assert_send(_: impl Send) {}
+    fn check(sink: &mut impl AsyncFileWriter) {
+        assert_send(sink.write(Bytes::new()));
+        assert_send(sink.complete());
+    }
+    check(&mut Vec::new());
+}
+
 #[tokio::test]
 async fn sink_errors_are_terminal() -> Result<(), AvroError> {
     let batch = record_batch!(("id", Int32, [1]))?;
@@ -290,16 +300,15 @@ async fn sink_errors_are_terminal() -> Result<(), AvroError> {
 
     struct FailingSink;
     impl AsyncFileWriter for FailingSink {
-        fn write(&mut self, _: Bytes) -> BoxFuture<'_, Result<(), AvroError>> {
-            panic!("an empty SOE stream must not send bytes")
+        fn write(&mut self, _: Bytes) -> impl Future<Output = Result<(), AvroError>> {
+            ready(Err(AvroError::General("unexpected write".into())))
         }
 
-        fn complete(&mut self) -> BoxFuture<'_, Result<(), AvroError>> {
-            async { Err(AvroError::General("commit failed".into())) }.boxed()
+        fn complete(&mut self) -> impl Future<Output = Result<(), AvroError>> {
+            ready(Err(AvroError::General("commit failed".into())))
         }
     }
-    let sink: Box<dyn AsyncFileWriter> = Box::new(FailingSink);
-    let mut writer = AsyncAvroStreamWriter::new(sink, schema).await?;
+    let mut writer = AsyncAvroStreamWriter::new(FailingSink, schema).await?;
     writer.write(&batch.slice(0, 0)).await?;
     assert!(matches!(writer.finish().await, Err(AvroError::General(e)) if e == "commit failed"));
     assert!(writer.write(&batch).await.is_err());

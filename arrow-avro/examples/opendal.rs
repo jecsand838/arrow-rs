@@ -65,16 +65,13 @@ fn to_avro_err(error: opendal::Error) -> AvroError {
 struct OpenDalWriter(Writer);
 
 impl AsyncFileWriter for OpenDalWriter {
-    fn write(&mut self, bytes: Bytes) -> BoxFuture<'_, Result<(), AvroError>> {
-        async move { self.0.write(bytes).await.map_err(to_avro_err) }.boxed()
+    async fn write(&mut self, bytes: Bytes) -> Result<(), AvroError> {
+        self.0.write(bytes).await.map_err(to_avro_err)
     }
 
-    fn complete(&mut self) -> BoxFuture<'_, Result<(), AvroError>> {
-        async move {
-            self.0.close().await.map_err(to_avro_err)?;
-            Ok(())
-        }
-        .boxed()
+    async fn complete(&mut self) -> Result<(), AvroError> {
+        self.0.close().await.map_err(to_avro_err)?;
+        Ok(())
     }
 }
 

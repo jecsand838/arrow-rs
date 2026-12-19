@@ -9,7 +9,6 @@ use crate::errors::AvroError;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use bytes::Bytes;
-use futures::future::{BoxFuture, FutureExt};
 use std::mem;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
@@ -18,44 +17,29 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 /// Tokio [`AsyncWrite`] sinks such as files, sockets and
 /// `object_store::buffered::BufWriter` implement this trait automatically.
 /// Custom sinks may buffer chunks or retry writes internally.
+/// Both methods can be implemented as `async fn` if their futures are [`Send`].
 pub trait AsyncFileWriter: Send {
     /// Append all bytes in order or return an error.
-    fn write(&mut self, bytes: Bytes) -> BoxFuture<'_, Result<(), AvroError>>;
+    fn write(&mut self, bytes: Bytes) -> impl Future<Output = Result<(), AvroError>> + Send;
 
     /// Flush buffered bytes and finalize the output, for example by committing an upload.
-    fn complete(&mut self) -> BoxFuture<'_, Result<(), AvroError>>;
-}
-
-impl AsyncFileWriter for Box<dyn AsyncFileWriter + '_> {
-    fn write(&mut self, bytes: Bytes) -> BoxFuture<'_, Result<(), AvroError>> {
-        self.as_mut().write(bytes)
-    }
-
-    fn complete(&mut self) -> BoxFuture<'_, Result<(), AvroError>> {
-        self.as_mut().complete()
-    }
+    fn complete(&mut self) -> impl Future<Output = Result<(), AvroError>> + Send;
 }
 
 impl<T: AsyncWrite + Unpin + Send> AsyncFileWriter for T {
-    fn write(&mut self, bytes: Bytes) -> BoxFuture<'_, Result<(), AvroError>> {
-        async move {
-            self.write_all(&bytes)
-                .await
-                .map_err(|e| AvroError::IoError("Error writing Avro data".into(), e))
-        }
-        .boxed()
+    async fn write(&mut self, bytes: Bytes) -> Result<(), AvroError> {
+        self.write_all(&bytes)
+            .await
+            .map_err(|e| AvroError::IoError("Error writing Avro data".into(), e))
     }
 
-    fn complete(&mut self) -> BoxFuture<'_, Result<(), AvroError>> {
-        async move {
-            self.flush()
-                .await
-                .map_err(|e| AvroError::IoError("Error flushing Avro writer".into(), e))?;
-            self.shutdown()
-                .await
-                .map_err(|e| AvroError::IoError("Error closing Avro writer".into(), e))
-        }
-        .boxed()
+    async fn complete(&mut self) -> Result<(), AvroError> {
+        self.flush()
+            .await
+            .map_err(|e| AvroError::IoError("Error flushing Avro writer".into(), e))?;
+        self.shutdown()
+            .await
+            .map_err(|e| AvroError::IoError("Error closing Avro writer".into(), e))
     }
 }
 
