@@ -22,6 +22,7 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use std::io::Cursor;
 use std::sync::Arc;
+use tokio::io::AsyncReadExt;
 
 #[tokio::test]
 async fn ocf_round_trip_with_sync_and_async_readers() -> Result<(), AvroError> {
@@ -84,6 +85,19 @@ async fn single_object_round_trip() -> Result<(), AvroError> {
         .build_decoder()?;
     assert_eq!(decoder.decode(&bytes)?, bytes.len());
     assert_eq!(decoder.flush()?, Some(batch));
+    Ok(())
+}
+
+#[tokio::test]
+async fn soe_does_not_reserve_ocf_block_capacity() -> Result<(), AvroError> {
+    let batch = record_batch!(("id", Int32, [1]))?;
+    let mut writer = WriterBuilder::new(batch.schema().as_ref().clone())
+        .with_capacity(usize::MAX)
+        .build_async::<_, AvroSoeFormat>(Vec::new())
+        .await?;
+    writer.write(&batch).await?;
+    writer.finish().await?;
+    assert!(writer.into_inner().starts_with(&SINGLE_OBJECT_MAGIC));
     Ok(())
 }
 
@@ -200,32 +214,63 @@ async fn invalid_configuration_leaves_sink_untouched() -> Result<(), AvroError> 
     Ok(())
 }
 
-#[cfg(not(feature = "avro_custom_types"))]
 #[tokio::test]
 async fn encoding_error_preserves_pending_records() -> Result<(), AvroError> {
-    let batch = record_batch!(("id", UInt64, [1, 2, u64::MAX]))?;
-    let mut writer = AsyncAvroWriter::new(Vec::new(), batch.schema().as_ref().clone()).await?;
+    let batch = record_batch!(("t", Second32, [0, 2, i32::MAX]))?;
+    let mut schema = batch.schema().as_ref().clone();
+    // Force conversion to milliseconds even when avro_custom_types supports seconds.
+    schema.metadata.insert(
+        SCHEMA_METADATA_KEY,
+        r#"{"type":"record","name":"Row","fields":[{"name":"t","type":{"type":"int","logicalType":"time-millis"}}]}"#,
+    );
+    let mut writer = AsyncAvroWriter::new(Vec::new(), schema).await?;
     writer.write(&batch.slice(0, 1)).await?;
-    assert!(writer.write(&batch.slice(1, 2)).await.is_err());
+    assert!(matches!(
+        writer.write(&batch.slice(1, 2)).await,
+        Err(AvroError::InvalidArgument(_))
+    ));
     writer.write(&batch.slice(0, 1)).await?;
     writer.finish().await?;
     let data = writer.into_inner();
-    let reader = ReaderBuilder::new().build(data.as_slice())?;
-    assert_eq!(
-        reader.collect::<Result<Vec<_>, _>>()?,
-        [record_batch!(("id", Int64, [1, 1]))?]
-    );
+    let header = read_header_info(data.as_slice())?;
+    let block = &data[header.header_len() as usize..];
+    // Two rows, two bytes, and two zero values, all zigzag encoded.
+    assert_eq!(block.strip_suffix(&header.sync()).unwrap(), &[4, 4, 0, 0]);
     Ok(())
 }
 
 #[tokio::test]
-async fn cancelled_partial_write_cannot_be_replayed() -> Result<(), AvroError> {
+async fn cancelled_partial_soe_write_cannot_be_replayed() -> Result<(), AvroError> {
     let batch = record_batch!(("id", Int32, [1]))?;
     let (sink, _reader) = tokio::io::duplex(1);
     let mut writer = AsyncAvroStreamWriter::new(sink, batch.schema().as_ref().clone()).await?;
     assert!(writer.write(&batch).now_or_never().is_none());
     assert!(matches!(writer.write(&batch).now_or_never(), Some(Err(_))));
     assert!(matches!(writer.finish().now_or_never(), Some(Err(_))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_ocf_block_cannot_be_replayed() -> Result<(), AvroError> {
+    let batch = RecordBatch::try_from_iter([("id", create_array!(Int32, [1]) as ArrayRef)])?;
+    let schema = batch.schema().as_ref().clone();
+    let header_len = AsyncAvroWriter::new(Vec::new(), schema.clone())
+        .await?
+        .into_inner()
+        .len();
+    // Leave room for the row count and byte count, so the payload write blocks.
+    let (sink, mut reader) = tokio::io::duplex(header_len + 2);
+    let mut writer = AsyncAvroWriter::new(sink, schema).await?;
+    assert!(matches!(writer.write(&batch).now_or_never(), Some(Ok(()))));
+    assert!(writer.flush().now_or_never().is_none());
+
+    let mut sent = vec![0; header_len + 2];
+    assert_eq!(reader.read(&mut sent).await?, sent.len());
+    assert_eq!(&sent[header_len..], &[2, 2]);
+    assert!(matches!(writer.flush().now_or_never(), Some(Err(_))));
+    assert!(matches!(writer.finish().now_or_never(), Some(Err(_))));
+    drop(writer);
+    assert_eq!(reader.read(&mut sent).await?, 0);
     Ok(())
 }
 

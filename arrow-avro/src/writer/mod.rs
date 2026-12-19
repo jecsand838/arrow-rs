@@ -372,7 +372,8 @@ impl WriterBuilder {
     /// This is used as a hint to pre-allocate staging buffers for writing.
     /// Async OCF writers also emit a block when its uncompressed size reaches
     /// this many bytes (default 1024), checked after each batch. Set to zero
-    /// to emit a block for each non-empty batch.
+    /// to emit a block for each non-empty batch. Async SOE writers ignore
+    /// the block capacity and use [`Self::with_row_capacity`] for pre-allocation.
     pub fn with_capacity(mut self, capacity: usize) -> Self {
         self.capacity = capacity;
         self

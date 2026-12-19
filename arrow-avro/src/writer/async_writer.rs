@@ -181,10 +181,15 @@ impl<W: AsyncFileWriter, F: AvroFormat> AsyncWriter<W, F> {
             .checked_add(batch.num_rows().try_into()?)
             .ok_or_else(|| AvroError::InvalidArgument("Too many rows in Avro block".into()))?;
         let start = self.inner.writer.len();
+        let block_target = if self.inner.format.sync_marker().is_some() {
+            self.inner.capacity
+        } else {
+            0
+        };
         let reserve = self
             .row_capacity
             .saturating_mul(batch.num_rows())
-            .max(self.inner.capacity.saturating_sub(start));
+            .max(block_target.saturating_sub(start));
         self.inner
             .writer
             .try_reserve(reserve)
@@ -195,9 +200,7 @@ impl<W: AsyncFileWriter, F: AvroFormat> AsyncWriter<W, F> {
             return Err(e);
         }
         self.buffered_rows = rows;
-        if self.inner.format.sync_marker().is_none()
-            || self.inner.writer.len() >= self.inner.capacity
-        {
+        if self.inner.writer.len() >= block_target {
             self.flush().await?;
         }
         Ok(())
