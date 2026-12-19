@@ -74,10 +74,11 @@ async fn single_object_round_trip() -> Result<(), AvroError> {
     let schema = batch.schema();
     let mut store = SchemaStore::new();
     store.register(AvroSchema::try_from(schema.as_ref())?)?;
-    let mut writer = AsyncAvroStreamWriter::new(Vec::new(), schema.as_ref().clone()).await?;
+    let sink = tokio::io::BufWriter::new(Vec::new());
+    let mut writer = AsyncAvroStreamWriter::new(sink, schema.as_ref().clone()).await?;
     writer.write(&batch).await?;
     writer.finish().await?;
-    let bytes = writer.into_inner();
+    let bytes = writer.into_inner().into_inner();
 
     assert!(bytes.starts_with(&SINGLE_OBJECT_MAGIC));
     let mut decoder = ReaderBuilder::new()

@@ -370,10 +370,10 @@ impl WriterBuilder {
     /// Sets the expected capacity (in bytes) for internal buffers.
     ///
     /// This is used as a hint to pre-allocate staging buffers for writing.
-    /// Async OCF writers also emit a block when its uncompressed size reaches
-    /// this many bytes (default 1024), checked after each batch. Set to zero
-    /// to emit a block for each non-empty batch. Async SOE writers ignore
-    /// the block capacity and use [`Self::with_row_capacity`] for pre-allocation.
+    /// Async OCF writers use this as the uncompressed block size target
+    /// (default 1024), checked after each batch. Set to zero to emit a block
+    /// for each non-empty batch. Async SOE writers ignore the block capacity.
+    /// Use [`Self::with_row_capacity`] for async buffer pre-allocation.
     pub fn with_capacity(mut self, capacity: usize) -> Self {
         self.capacity = capacity;
         self
@@ -383,6 +383,8 @@ impl WriterBuilder {
     ///
     /// This setting affects [`Encoder`] and async writers.
     /// It is used as a hint to reduce reallocations when the typical encoded row size is known.
+    /// Async writers default to one byte per field of a non-null data type.
+    /// Both encoders reserve at least the size of the per-record prefix.
     pub fn with_row_capacity(mut self, capacity: usize) -> Self {
         self.row_capacity = Some(capacity);
         self
@@ -731,7 +733,7 @@ impl<W: Write> Writer<W, AvroSoeFormat> {
 
 impl<W: Write, F: AvroFormat> Writer<W, F> {
     fn validate_batch(&self, batch: &RecordBatch) -> Result<(), AvroError> {
-        if batch.schema().fields() != self.schema.fields() {
+        if batch.schema_ref().fields() != self.schema.fields() {
             return Err(AvroError::SchemaError(
                 "Schema of RecordBatch differs from Writer schema".to_string(),
             ));

@@ -8,9 +8,12 @@ use super::{Writer, WriterBuilder};
 use crate::errors::AvroError;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use std::mem;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+// The OCF row and byte counts each take at most ten bytes as Avro longs.
+const MAX_BLOCK_HEADER_LEN: usize = 20;
 
 /// An asynchronous sink for Avro files and record streams.
 ///
@@ -34,9 +37,6 @@ impl<T: AsyncWrite + Unpin + Send> AsyncFileWriter for T {
     }
 
     async fn complete(&mut self) -> Result<(), AvroError> {
-        self.flush()
-            .await
-            .map_err(|e| AvroError::IoError("Error flushing Avro writer".into(), e))?;
         self.shutdown()
             .await
             .map_err(|e| AvroError::IoError("Error closing Avro writer".into(), e))
@@ -52,10 +52,18 @@ impl WriterBuilder {
         W: AsyncFileWriter,
         F: AvroFormat,
     {
-        let row_capacity = self.row_capacity.unwrap_or(0);
+        let row_capacity = self.row_capacity.unwrap_or_else(|| {
+            self.schema
+                .fields()
+                .iter()
+                .filter(|f| !f.data_type().is_null())
+                .count()
+        });
         let mut inner = self.build::<_, F>(Vec::new())?;
+        let row_capacity = inner.encoder.row_capacity_hint(row_capacity);
+        let sync = inner.format.sync_marker().copied().map(Bytes::from_owner);
         if let Some(codec) = inner.compression
-            && inner.format.sync_marker().is_some()
+            && sync.is_some()
             && !codec.is_enabled()
         {
             return Err(AvroError::InvalidArgument(format!(
@@ -68,6 +76,7 @@ impl WriterBuilder {
         Ok(AsyncWriter {
             sink,
             inner,
+            sync,
             row_capacity,
             buffered_rows: 0,
             state: State::Open,
@@ -96,6 +105,7 @@ enum State {
 pub struct AsyncWriter<W, F: AvroFormat> {
     sink: W,
     inner: Writer<Vec<u8>, F>,
+    sync: Option<Bytes>,
     row_capacity: usize,
     buffered_rows: i64,
     state: State,
@@ -165,26 +175,29 @@ impl<W: AsyncFileWriter, F: AvroFormat> AsyncWriter<W, F> {
             .checked_add(batch.num_rows().try_into()?)
             .ok_or_else(|| AvroError::InvalidArgument("Too many rows in Avro block".into()))?;
         let start = self.inner.writer.len();
-        let block_target = if self.inner.format.sync_marker().is_some() {
-            self.inner.capacity
-        } else {
-            0
+        // Leave room to frame uncompressed blocks in place, even on early flush.
+        let (headroom, marker_len) = match (&self.sync, self.inner.compression) {
+            (Some(marker), None) => (MAX_BLOCK_HEADER_LEN, marker.len()),
+            _ => (0, 0),
         };
         let reserve = self
             .row_capacity
             .saturating_mul(batch.num_rows())
-            .max(block_target.saturating_sub(start));
+            .saturating_add(headroom.saturating_sub(start) + marker_len);
         self.inner
             .writer
             .try_reserve(reserve)
             .map_err(|e| AvroError::External(Box::new(e)))?;
+        if start == 0 {
+            self.inner.writer.resize(headroom, 0);
+        }
         if let Err(e) = self.inner.write_records(batch) {
             // A failed batch may have appended part of a record to a pending block.
             self.inner.writer.truncate(start);
             return Err(e);
         }
         self.buffered_rows = rows;
-        if self.inner.writer.len() >= block_target {
+        if self.sync.is_none() || self.inner.writer.len() - headroom >= self.inner.capacity {
             self.flush().await?;
         }
         Ok(())
@@ -208,23 +221,43 @@ impl<W: AsyncFileWriter, F: AvroFormat> AsyncWriter<W, F> {
 
         // A cancelled write may have reached the sink. Never replay a partial block.
         self.state = State::Failed;
-        if let Some(sync) = self.inner.format.sync_marker() {
-            let data = match self.inner.compression {
+        if let Some(sync) = &self.sync {
+            let (mut data, headroom) = match self.inner.compression {
                 Some(codec) => {
                     let compressed = codec.compress(&self.inner.writer)?;
                     self.inner.writer.clear();
-                    compressed
+                    (compressed, 0)
                 }
-                None => mem::take(&mut self.inner.writer),
+                None => (mem::take(&mut self.inner.writer), MAX_BLOCK_HEADER_LEN),
             };
-            let mut header = Vec::with_capacity(20);
-            write_long(&mut header, self.buffered_rows)?;
-            write_long(&mut header, data.len().try_into()?)?;
-            self.sink.write(header.into()).await?;
-            if !data.is_empty() {
-                self.sink.write(data.into()).await?;
+            let mut header = [0; MAX_BLOCK_HEADER_LEN];
+            let mut remaining = &mut header[..];
+            write_long(&mut remaining, self.buffered_rows)?;
+            write_long(&mut remaining, (data.len() - headroom).try_into()?)?;
+            let len = MAX_BLOCK_HEADER_LEN - remaining.len();
+            let start = if headroom == 0 {
+                self.sink
+                    .write(Bytes::copy_from_slice(&header[..len]))
+                    .await?;
+                0
+            } else {
+                let start = headroom - len;
+                data[start..headroom].copy_from_slice(&header[..len]);
+                start
+            };
+            // Appending the marker must never reallocate the encoded payload.
+            let marker_fits = data.capacity() - data.len() >= sync.len();
+            if marker_fits {
+                data.extend_from_slice(sync);
             }
-            self.sink.write(Bytes::copy_from_slice(sync)).await?;
+            let mut data = Bytes::from(data);
+            data.advance(start);
+            if !data.is_empty() {
+                self.sink.write(data).await?;
+            }
+            if !marker_fits {
+                self.sink.write(sync.clone()).await?;
+            }
         } else if !self.inner.writer.is_empty() {
             self.sink
                 .write(mem::take(&mut self.inner.writer).into())
@@ -253,5 +286,74 @@ impl<W: AsyncFileWriter, F: AvroFormat> AsyncWriter<W, F> {
     /// Return the underlying sink, discarding buffered records unless [`Self::finish`] was called.
     pub fn into_inner(self) -> W {
         self.sink
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::FingerprintStrategy;
+    use arrow_array::{ArrayRef, Int32Array};
+    use std::future::ready;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn ocf_flush_keeps_payload_in_place() -> Result<(), AvroError> {
+        struct Chunks(Vec<Bytes>);
+        impl AsyncFileWriter for Chunks {
+            fn write(&mut self, bytes: Bytes) -> impl Future<Output = Result<(), AvroError>> {
+                self.0.push(bytes);
+                ready(Ok(()))
+            }
+
+            fn complete(&mut self) -> impl Future<Output = Result<(), AvroError>> {
+                ready(Ok(()))
+            }
+        }
+
+        let ids = Arc::new(Int32Array::from(vec![1; 64])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("id", ids)])?;
+        let mut writer = WriterBuilder::new(batch.schema_ref().as_ref().clone())
+            .with_capacity(64 * 1024)
+            .build_async::<_, AvroOcfFormat>(Chunks(Vec::new()))
+            .await?;
+        let sync = *writer.sync_marker().unwrap();
+        for split_marker in [false, true] {
+            writer.write(&batch).await?;
+            let buf = &mut writer.inner.writer;
+            assert!(buf.capacity() < 64 * 1024);
+            if split_marker {
+                // Force the fallback for blocks with no spare capacity.
+                *buf = mem::take(buf).into_boxed_slice().into_vec();
+            }
+            let payload = buf[MAX_BLOCK_HEADER_LEN..].as_ptr();
+            let start = writer.sink.0.len();
+            writer.flush().await?;
+            let chunks = &writer.sink.0[start..];
+            assert_eq!(chunks.len(), if split_marker { 2 } else { 1 });
+            // Both counts are 64, each encoded as a two-byte Avro long.
+            assert_eq!(&chunks[0][..4], &[128, 1, 128, 1]);
+            assert_eq!(chunks[0][4..].as_ptr(), payload);
+            assert!(chunks.last().unwrap().ends_with(&sync));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn soe_row_hint_covers_the_prefix() -> Result<(), AvroError> {
+        for (strategy, hint, expected) in [
+            (FingerprintStrategy::Rabin, 0, 10),
+            (FingerprintStrategy::Id(42), 1, 5),
+            (FingerprintStrategy::Id64(42), 0, 9),
+            (FingerprintStrategy::Id64(42), 16, 16),
+        ] {
+            let writer = WriterBuilder::new(Schema::empty())
+                .with_fingerprint_strategy(strategy)
+                .with_row_capacity(hint)
+                .build_async::<_, AvroSoeFormat>(Vec::new())
+                .await?;
+            assert_eq!(writer.row_capacity, expected);
+        }
+        Ok(())
     }
 }
