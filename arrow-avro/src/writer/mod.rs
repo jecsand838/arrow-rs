@@ -32,6 +32,10 @@
 //! | Publish individual records to Kafka/Pulsar | [`crate::writer::Encoder`] |
 //! | Need per-row byte slices for custom framing | [`crate::writer::Encoder`] |
 //!
+//! Enable the `async` feature to write OCF files with `AsyncAvroWriter` or SOE
+//! streams with `AsyncAvroStreamWriter`. Both accept Tokio writers and custom
+//! `AsyncFileWriter` sinks.
+//!
 //! ## Per-Record Prefix Formats
 //!
 //! For [`crate::writer::AvroStreamWriter`] and [`crate::writer::Encoder`], each record is automatically prefixed
@@ -149,6 +153,11 @@ use std::sync::Arc;
 mod encoder;
 /// Logic for different Avro container file formats.
 pub mod format;
+
+#[cfg(feature = "async")]
+mod async_writer;
+#[cfg(feature = "async")]
+pub use async_writer::{AsyncAvroStreamWriter, AsyncAvroWriter, AsyncFileWriter, AsyncWriter};
 
 /// A contiguous set of Avro encoded rows.
 ///
@@ -361,6 +370,9 @@ impl WriterBuilder {
     /// Sets the expected capacity (in bytes) for internal buffers.
     ///
     /// This is used as a hint to pre-allocate staging buffers for writing.
+    /// Async OCF writers also emit a block when its uncompressed size reaches
+    /// this many bytes (default 1024), checked after each batch. Set to zero
+    /// to emit a block for each non-empty batch.
     pub fn with_capacity(mut self, capacity: usize) -> Self {
         self.capacity = capacity;
         self
@@ -368,7 +380,7 @@ impl WriterBuilder {
 
     /// Sets the expected byte size for each encoded row.
     ///
-    /// This setting affects [`Encoder`] created via [`build_encoder`](Self::build_encoder).
+    /// This setting affects [`Encoder`] and async writers.
     /// It is used as a hint to reduce reallocations when the typical encoded row size is known.
     pub fn with_row_capacity(mut self, capacity: usize) -> Self {
         self.row_capacity = Some(capacity);
@@ -717,16 +729,21 @@ impl<W: Write> Writer<W, AvroSoeFormat> {
 }
 
 impl<W: Write, F: AvroFormat> Writer<W, F> {
-    /// Serialize one [`RecordBatch`] to the output.
-    pub fn write(&mut self, batch: &RecordBatch) -> Result<(), AvroError> {
+    fn validate_batch(&self, batch: &RecordBatch) -> Result<(), AvroError> {
         if batch.schema().fields() != self.schema.fields() {
             return Err(AvroError::SchemaError(
                 "Schema of RecordBatch differs from Writer schema".to_string(),
             ));
         }
+        Ok(())
+    }
+
+    /// Serialize one [`RecordBatch`] to the output.
+    pub fn write(&mut self, batch: &RecordBatch) -> Result<(), AvroError> {
+        self.validate_batch(batch)?;
         match self.format.sync_marker() {
             Some(&sync) => self.write_ocf_block(batch, &sync),
-            None => self.write_stream(batch),
+            None => self.write_records(batch),
         }
     }
 
@@ -770,7 +787,7 @@ impl<W: Write, F: AvroFormat> Writer<W, F> {
         Ok(())
     }
 
-    fn write_stream(&mut self, batch: &RecordBatch) -> Result<(), AvroError> {
+    fn write_records(&mut self, batch: &RecordBatch) -> Result<(), AvroError> {
         self.encoder.encode(&mut self.writer, batch)?;
         Ok(())
     }

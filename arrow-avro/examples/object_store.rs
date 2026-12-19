@@ -5,10 +5,11 @@
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use arrow_avro::errors::AvroError;
 use arrow_avro::reader::{AsyncAvroFileReader, AsyncFileReader, SpawnedReader};
-use arrow_avro::writer::AvroWriter;
+use arrow_avro::writer::AsyncAvroWriter;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::{FutureExt, TryStreamExt};
+use object_store::buffered::BufWriter;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
@@ -16,12 +17,14 @@ use std::error::Error;
 use std::ops::Range;
 use std::sync::Arc;
 
-/// This example demonstrates reading Avro files from object storage via the
-/// [`object_store`] crate, without the deprecated `AvroObjectReader` type.
+/// This example demonstrates writing and reading Avro files on object storage
+/// using the [`object_store`] crate.
 ///
 /// # Example Overview
 ///
-/// 1. Writes an Avro Object Container File to an [`ObjectStore`]
+/// 1. Writes an Avro Object Container File to an [`ObjectStore`] with
+///    [`AsyncAvroWriter`]. The [`BufWriter`] switches to multipart uploads
+///    when its buffer fills. Calling [`AsyncAvroWriter::finish`] commits the upload.
 ///
 /// 2. Reads it back with [`ObjectStoreReader`], a minimal [`AsyncFileReader`]
 ///    implementation on top of an [`ObjectStore`] (equivalent of
@@ -40,12 +43,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let col = Arc::new(Int64Array::from_iter_values([1, 2, 3])) as ArrayRef;
     let batch = RecordBatch::try_from_iter([("col", col)])?;
 
-    let mut writer = AvroWriter::new(Vec::new(), batch.schema().as_ref().clone())?;
-    writer.write(&batch)?;
-    writer.finish()?;
-    store
-        .put(&path, Bytes::from(writer.into_inner()).into())
-        .await?;
+    let sink = BufWriter::new(Arc::clone(&store), path.clone());
+    let mut writer = AsyncAvroWriter::new(sink, batch.schema().as_ref().clone()).await?;
+    writer.write(&batch).await?;
+    writer.finish().await?;
 
     // 2. Read it back with an `AsyncFileReader` implemented on `ObjectStore`.
     // The builder requires the file size, which can be obtained via `head`

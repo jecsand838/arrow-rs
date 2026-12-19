@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+#![cfg(feature = "async")]
+
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, create_array, record_batch};
+use arrow_avro::compression::CompressionCodec;
+use arrow_avro::errors::AvroError;
+use arrow_avro::reader::{AsyncAvroFileReader, ReaderBuilder, read_header_info};
+use arrow_avro::schema::{
+    AvroSchema, FingerprintStrategy, SCHEMA_METADATA_KEY, SINGLE_OBJECT_MAGIC, SchemaStore,
+};
+use arrow_avro::writer::format::{AvroBinaryFormat, AvroOcfFormat, AvroSoeFormat};
+use arrow_avro::writer::{AsyncAvroStreamWriter, AsyncAvroWriter, AsyncFileWriter, WriterBuilder};
+use bytes::Bytes;
+use futures::future::BoxFuture;
+use futures::{FutureExt, TryStreamExt};
+use object_store::buffered::{BufReader, BufWriter};
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt};
+use std::io::Cursor;
+use std::sync::Arc;
+
+#[tokio::test]
+async fn ocf_round_trip_with_sync_and_async_readers() -> Result<(), AvroError> {
+    let batch = record_batch!(
+        ("id", Int64, [1, -2, 300]),
+        ("name", Utf8, [Some("alice"), None, Some("bob")])
+    )?;
+    let expected = [batch.slice(0, 2), batch.slice(2, 1)];
+    for codec in [
+        None::<CompressionCodec>,
+        #[cfg(feature = "deflate")]
+        Some(CompressionCodec::Deflate),
+        #[cfg(feature = "snappy")]
+        Some(CompressionCodec::Snappy),
+        #[cfg(all(feature = "zstd", not(miri)))]
+        Some(CompressionCodec::ZStandard),
+        #[cfg(all(feature = "bzip2", not(miri)))]
+        Some(CompressionCodec::Bzip2),
+        #[cfg(all(feature = "xz", not(miri)))]
+        Some(CompressionCodec::Xz),
+    ] {
+        let mut writer = WriterBuilder::new(batch.schema().as_ref().clone())
+            .with_compression(codec)
+            .with_capacity(0)
+            .build_async::<_, AvroOcfFormat>(Vec::new())
+            .await?;
+        writer.write_batches(&[&expected[0], &expected[1]]).await?;
+        writer.finish().await?;
+        let bytes = writer.into_inner();
+
+        let reader = ReaderBuilder::new()
+            .with_batch_size(2)
+            .build(bytes.as_slice())?;
+        assert_eq!(reader.avro_header().compression()?, codec);
+        assert_eq!(reader.collect::<Result<Vec<_>, _>>()?, expected);
+
+        let size = bytes.len() as u64;
+        let reader = AsyncAvroFileReader::builder(Cursor::new(bytes), size, 2)
+            .try_build()
+            .await?;
+        assert_eq!(reader.try_collect::<Vec<_>>().await?, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_object_round_trip() -> Result<(), AvroError> {
+    let batch = record_batch!(("id", Int32, [Some(10), None, Some(30)]))?;
+    let schema = batch.schema();
+    let mut store = SchemaStore::new();
+    store.register(AvroSchema::try_from(schema.as_ref())?)?;
+    let mut writer = AsyncAvroStreamWriter::new(Vec::new(), schema.as_ref().clone()).await?;
+    writer.write(&batch).await?;
+    writer.finish().await?;
+    let bytes = writer.into_inner();
+
+    assert!(bytes.starts_with(&SINGLE_OBJECT_MAGIC));
+    let mut decoder = ReaderBuilder::new()
+        .with_writer_schema_store(store)
+        .build_decoder()?;
+    assert_eq!(decoder.decode(&bytes)?, bytes.len());
+    assert_eq!(decoder.flush()?, Some(batch));
+    Ok(())
+}
+
+#[tokio::test]
+async fn confluent_schema_id_prefixes_each_record() -> Result<(), AvroError> {
+    let batch = RecordBatch::try_from_iter([("id", create_array!(Int32, [1, -1]) as ArrayRef)])?;
+    let mut writer = WriterBuilder::new(batch.schema().as_ref().clone())
+        .with_fingerprint_strategy(FingerprintStrategy::Id(0x0102_0304))
+        .build_async::<_, AvroSoeFormat>(Vec::new())
+        .await?;
+    writer.write(&batch).await?;
+    writer.finish().await?;
+    // Each big-endian schema ID is followed by a zigzag-encoded integer.
+    assert_eq!(writer.into_inner(), [0, 1, 2, 3, 4, 2, 0, 1, 2, 3, 4, 1]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn multipart_upload_commits_on_finish() -> Result<(), Box<dyn std::error::Error>> {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let path = Path::from("multipart.avro");
+    // A small part size forces multipart upload even for the OCF header.
+    let sink = BufWriter::with_capacity(Arc::clone(&store), path.clone(), 64);
+    let ids = Arc::new(Int64Array::from_iter_values(0..256)) as ArrayRef;
+    let batch = RecordBatch::try_from_iter([("id", ids)])?;
+    let mut writer = AsyncAvroWriter::new(sink, batch.schema().as_ref().clone()).await?;
+    writer.write(&batch).await?;
+    assert!(matches!(
+        store.head(&path).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    writer.finish().await?;
+
+    let meta = store.head(&path).await?;
+    let source = BufReader::new(store, &meta);
+    let reader = AsyncAvroFileReader::builder(source, meta.size, batch.num_rows())
+        .try_build()
+        .await?;
+    assert_eq!(reader.try_collect::<Vec<_>>().await?, vec![batch]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ocf_block_boundaries() -> Result<(), AvroError> {
+    let batch =
+        RecordBatch::try_from_iter([("id", create_array!(Int32, [1, 2, 3, 4]) as ArrayRef)])?;
+    let mut writer = WriterBuilder::new(batch.schema().as_ref().clone())
+        .with_capacity(2)
+        .build_async::<_, AvroOcfFormat>(Vec::new())
+        .await?;
+    let sync = *writer.sync_marker().unwrap();
+    writer.write(&batch.slice(0, 0)).await?;
+    writer.write(&batch.slice(0, 1)).await?;
+    let other = record_batch!(("other", Int32, [1]))?;
+    assert!(matches!(
+        writer.write(&other).await,
+        Err(AvroError::SchemaError(_))
+    ));
+    writer.write(&batch.slice(1, 1)).await?;
+    writer.write(&batch.slice(2, 1)).await?;
+    writer.flush().await?;
+    writer.write(&batch.slice(3, 1)).await?;
+    writer.finish().await?;
+    writer.finish().await?;
+    assert!(writer.write(&batch).await.is_err());
+
+    let data = writer.into_inner();
+    let header = read_header_info(data.as_slice())?;
+    assert_eq!(header.sync(), sync);
+    // Each block starts with zigzag-encoded row and byte counts.
+    let mut blocks = &data[header.header_len() as usize..];
+    for expected in [&[4, 4, 2, 4][..], &[2, 2, 6], &[2, 2, 8]] {
+        blocks = blocks.strip_prefix(expected).unwrap();
+        blocks = blocks.strip_prefix(&sync).unwrap();
+    }
+    assert!(blocks.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_configuration_leaves_sink_untouched() -> Result<(), AvroError> {
+    let mut sink = Vec::new();
+    let mut schema = record_batch!(("id", Int32, [1]))?.schema().as_ref().clone();
+    #[cfg(not(feature = "deflate"))]
+    assert!(matches!(
+        WriterBuilder::new(schema.clone())
+            .with_compression(Some(CompressionCodec::Deflate))
+            .build_async::<_, AvroOcfFormat>(&mut sink)
+            .await,
+        Err(AvroError::InvalidArgument(_))
+    ));
+    assert!(
+        WriterBuilder::new(schema.clone())
+            .build_async::<_, AvroBinaryFormat>(&mut sink)
+            .await
+            .is_err()
+    );
+    assert!(
+        WriterBuilder::new(schema.clone())
+            .with_compression(Some(CompressionCodec::Deflate))
+            .build_async::<_, AvroSoeFormat>(&mut sink)
+            .await
+            .is_err()
+    );
+    schema.metadata.insert(
+        SCHEMA_METADATA_KEY,
+        r#"{"type":"record","name":"row","fields":[{"name":"missing","type":"int"}]}"#,
+    );
+    assert!(matches!(
+        AsyncAvroWriter::new(&mut sink, schema).await,
+        Err(AvroError::SchemaError(_))
+    ));
+    assert!(sink.is_empty());
+    Ok(())
+}
+
+#[cfg(not(feature = "avro_custom_types"))]
+#[tokio::test]
+async fn encoding_error_preserves_pending_records() -> Result<(), AvroError> {
+    let batch = record_batch!(("id", UInt64, [1, 2, u64::MAX]))?;
+    let mut writer = AsyncAvroWriter::new(Vec::new(), batch.schema().as_ref().clone()).await?;
+    writer.write(&batch.slice(0, 1)).await?;
+    assert!(writer.write(&batch.slice(1, 2)).await.is_err());
+    writer.write(&batch.slice(0, 1)).await?;
+    writer.finish().await?;
+    let data = writer.into_inner();
+    let reader = ReaderBuilder::new().build(data.as_slice())?;
+    assert_eq!(
+        reader.collect::<Result<Vec<_>, _>>()?,
+        [record_batch!(("id", Int64, [1, 1]))?]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_partial_write_cannot_be_replayed() -> Result<(), AvroError> {
+    let batch = record_batch!(("id", Int32, [1]))?;
+    let (sink, _reader) = tokio::io::duplex(1);
+    let mut writer = AsyncAvroStreamWriter::new(sink, batch.schema().as_ref().clone()).await?;
+    assert!(writer.write(&batch).now_or_never().is_none());
+    assert!(matches!(writer.write(&batch).now_or_never(), Some(Err(_))));
+    assert!(matches!(writer.finish().now_or_never(), Some(Err(_))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn sink_errors_are_terminal() -> Result<(), AvroError> {
+    let batch = record_batch!(("id", Int32, [1]))?;
+    let schema = batch.schema().as_ref().clone();
+    let (sink, reader) = tokio::io::duplex(1024);
+    let mut writer = AsyncAvroWriter::new(sink, schema.clone()).await?;
+    writer.write(&batch).await?;
+    drop(reader);
+    assert!(matches!(
+        writer.finish().await,
+        Err(AvroError::IoError(_, _))
+    ));
+    assert!(writer.finish().await.is_err());
+
+    struct FailingSink;
+    impl AsyncFileWriter for FailingSink {
+        fn write(&mut self, _: Bytes) -> BoxFuture<'_, Result<(), AvroError>> {
+            panic!("an empty SOE stream must not send bytes")
+        }
+
+        fn complete(&mut self) -> BoxFuture<'_, Result<(), AvroError>> {
+            async { Err(AvroError::General("commit failed".into())) }.boxed()
+        }
+    }
+    let sink: Box<dyn AsyncFileWriter> = Box::new(FailingSink);
+    let mut writer = AsyncAvroStreamWriter::new(sink, schema).await?;
+    writer.write(&batch.slice(0, 0)).await?;
+    assert!(matches!(writer.finish().await, Err(AvroError::General(e)) if e == "commit failed"));
+    assert!(writer.write(&batch).await.is_err());
+    Ok(())
+}

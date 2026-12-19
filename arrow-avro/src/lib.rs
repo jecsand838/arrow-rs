@@ -186,6 +186,15 @@
 //!
 //! [object_store]: https://docs.rs/object_store/latest/object_store/
 //!
+//! ## Async writing (`async` feature)
+//!
+//! The [`writer`] module provides `AsyncAvroWriter` for OCF files and
+//! `AsyncAvroStreamWriter` for SOE streams. Both accept Tokio `AsyncWrite` sinks,
+//! including `object_store::buffered::BufWriter`, or a custom `AsyncFileWriter`.
+//! Configure compression, block capacity or schema fingerprints with
+//! `WriterBuilder::build_async`. Call `finish().await` to deliver the
+//! last block and finalize the output.
+//!
 //! ---
 //!
 //! ### Modules
@@ -211,9 +220,8 @@
 //! - `xz` — enable XZ/LZMA block compression.
 //!
 //! **Async (opt‑in)**
-//! - `async` — enable async APIs for reading Avro (`AsyncAvroFileReader`, `AsyncFileReader` trait).
-//!   Cloud storage (S3, GCS, Azure Blob, etc.) can be integrated by implementing
-//!   `AsyncFileReader` on top of a client such as the [`object_store`] crate.
+//! - `async` — enable async APIs for reading and writing Avro, including cloud storage
+//!   through the [`object_store`] crate.
 //! - `object_store` (**deprecated**): enables the deprecated `AvroObjectReader`.
 //!   Implement `AsyncFileReader` directly instead (see above). Implies `async`.
 //!   This feature will be removed in a future release.
