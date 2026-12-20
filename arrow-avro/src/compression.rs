@@ -34,18 +34,6 @@ pub enum CompressionCodec {
 }
 
 impl CompressionCodec {
-    /// Returns whether this build includes the codec.
-    #[cfg(feature = "async")]
-    pub(crate) fn is_enabled(self) -> bool {
-        match self {
-            Self::Deflate => cfg!(feature = "deflate"),
-            Self::Snappy => cfg!(feature = "snappy"),
-            Self::ZStandard => cfg!(feature = "zstd"),
-            Self::Bzip2 => cfg!(feature = "bzip2"),
-            Self::Xz => cfg!(feature = "xz"),
-        }
-    }
-
     #[cfg_attr(
         not(any(
             feature = "deflate",

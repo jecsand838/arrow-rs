@@ -749,7 +749,7 @@ impl<W: Write, F: AvroFormat> Writer<W, F> {
         self.validate_batch(batch)?;
         match self.format.sync_marker() {
             Some(&sync) => self.write_ocf_block(batch, &sync),
-            None => self.write_records(batch),
+            None => self.write_stream(batch),
         }
     }
 
@@ -793,7 +793,7 @@ impl<W: Write, F: AvroFormat> Writer<W, F> {
         Ok(())
     }
 
-    fn write_records(&mut self, batch: &RecordBatch) -> Result<(), AvroError> {
+    fn write_stream(&mut self, batch: &RecordBatch) -> Result<(), AvroError> {
         self.encoder.encode(&mut self.writer, batch)?;
         Ok(())
     }

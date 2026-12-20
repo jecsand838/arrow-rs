@@ -6,17 +6,17 @@
 //!
 //! Run with `cargo run -p arrow-avro --example opendal --features async`.
 //! Replace the Memory service and enable the corresponding OpenDAL service feature
-//! to use remote storage. The adapters use OpenDAL's native buffer APIs for
-//! writing blocks and reading byte ranges.
+//! to use remote storage. The adapter uses OpenDAL's native buffer APIs for range reads.
+//! The synchronous Avro writer buffers this small file in memory before uploading it.
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use arrow_avro::errors::AvroError;
 use arrow_avro::reader::{AsyncAvroFileReader, AsyncFileReader, SpawnedReader};
-use arrow_avro::writer::{AsyncAvroWriter, AsyncFileWriter};
+use arrow_avro::writer::AvroWriter;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::{FutureExt, TryStreamExt};
-use opendal::{Operator, Reader, Writer, services::Memory};
+use opendal::{Operator, Reader, services::Memory};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -27,10 +27,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let col = Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])) as ArrayRef;
     let batch = RecordBatch::try_from_iter([("col", col)])?;
 
-    let sink = OpenDalWriter(operator.writer(path).await?);
-    let mut writer = AsyncAvroWriter::new(sink, batch.schema().as_ref().clone()).await?;
-    writer.write(&batch).await?;
-    writer.finish().await?;
+    let mut writer = AvroWriter::new(Vec::new(), batch.schema().as_ref().clone())?;
+    writer.write(&batch)?;
+    // Flush the final Avro block before uploading the complete file.
+    writer.finish()?;
+    operator.write(path, writer.into_inner()).await?;
 
     let file_size = operator.stat(path).await?.content_length();
     let reader = OpenDalReader(operator.reader(path).await?);
@@ -60,19 +61,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn to_avro_err(error: opendal::Error) -> AvroError {
     AvroError::External(Box::new(error))
-}
-
-struct OpenDalWriter(Writer);
-
-impl AsyncFileWriter for OpenDalWriter {
-    async fn write(&mut self, bytes: Bytes) -> Result<(), AvroError> {
-        self.0.write(bytes).await.map_err(to_avro_err)
-    }
-
-    async fn complete(&mut self) -> Result<(), AvroError> {
-        self.0.close().await.map_err(to_avro_err)?;
-        Ok(())
-    }
 }
 
 /// Reads byte ranges through OpenDAL without an AsyncRead compatibility layer.

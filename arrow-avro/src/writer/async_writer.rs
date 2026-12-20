@@ -5,6 +5,7 @@
 use super::encoder::write_long;
 use super::format::{AvroFormat, AvroOcfFormat, AvroSoeFormat};
 use super::{Writer, WriterBuilder};
+use crate::compression::CompressionCodec;
 use crate::errors::AvroError;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
@@ -68,23 +69,31 @@ impl WriterBuilder {
     {
         let hint = self.row_capacity;
         let mut inner = self.build::<_, F>(Vec::new())?;
-        let row_capacity = inner.encoder.async_row_capacity(&inner.schema, hint);
-        let sync = inner.format.sync_marker().copied().map(Bytes::from_owner);
+        let sync = inner.format.sync_marker().copied();
         if let Some(codec) = inner.compression
             && sync.is_some()
-            && !codec.is_enabled()
         {
-            return Err(AvroError::InvalidArgument(format!(
-                "Support for the {codec:?} codec is disabled"
-            )));
+            let enabled = match codec {
+                CompressionCodec::Deflate => cfg!(feature = "deflate"),
+                CompressionCodec::Snappy => cfg!(feature = "snappy"),
+                CompressionCodec::ZStandard => cfg!(feature = "zstd"),
+                CompressionCodec::Bzip2 => cfg!(feature = "bzip2"),
+                CompressionCodec::Xz => cfg!(feature = "xz"),
+            };
+            if !enabled {
+                return Err(AvroError::InvalidArgument(format!(
+                    "Support for the {codec:?} codec is disabled"
+                )));
+            }
         }
+        let row_capacity = inner.encoder.async_row_capacity(&inner.schema, hint);
         if !inner.writer.is_empty() {
             sink.write(mem::take(&mut inner.writer).into()).await?;
         }
         Ok(AsyncWriter {
             sink,
             inner,
-            sync,
+            sync: sync.map(Bytes::from_owner),
             row_capacity,
             max_reservation: 0,
             buffered_rows: 0,
@@ -202,7 +211,7 @@ impl<W: AsyncFileWriter, F: AvroFormat> AsyncWriter<W, F> {
         if start == 0 {
             self.inner.writer.resize(headroom, 0);
         }
-        if let Err(e) = self.inner.write_records(batch) {
+        if let Err(e) = self.inner.write_stream(batch) {
             // Discard partial records and any excess capacity from the failed batch.
             self.inner.writer.truncate(start);
             self.inner.writer.shrink_to(capacity);
@@ -461,7 +470,7 @@ mod tests {
         let batch = RecordBatch::try_from_iter([("id", ids)])?;
         for hint in [1, 8] {
             let mut writer = WriterBuilder::new(batch.schema_ref().as_ref().clone())
-                .with_compression(Some(crate::compression::CompressionCodec::Deflate))
+                .with_compression(Some(CompressionCodec::Deflate))
                 .with_capacity(0)
                 .with_row_capacity(hint)
                 .build_async::<_, AvroOcfFormat>(tokio::io::sink())
@@ -488,7 +497,7 @@ mod tests {
         let narrow = record_batch!(("s", Utf8, vec![""; 4096]))?;
         let small = narrow.slice(0, 256);
         let mut writer = WriterBuilder::new(large.schema_ref().as_ref().clone())
-            .with_compression(Some(crate::compression::CompressionCodec::Deflate))
+            .with_compression(Some(CompressionCodec::Deflate))
             .with_capacity(64 * 1024)
             .with_row_capacity(64)
             .build_async::<_, AvroOcfFormat>(tokio::io::sink())

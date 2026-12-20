@@ -157,7 +157,7 @@ Call `finish().await` to send any remaining records and complete the sink.
 For Tokio writers, this shuts down the writer.
 
 For multipart uploads, pass an `object_store::buffered::BufWriter` directly
-as shown in the [object storage example](examples/object_store.rs).
+as shown in the [async object storage example](examples/async_object_store.rs).
 Its `AsyncWrite` implementation copies data into upload buffers. To avoid
 this copy, implement `AsyncFileWriter` on a local wrapper and pass each
 owned `Bytes` chunk to `BufWriter::put`. Buffering many small chunks this
@@ -169,7 +169,7 @@ Snappy reserves space for the maximum compressed size. For highly
 compressible data, a sink that keeps the resulting `Bytes` can retain
 much more memory than the compressed block length suggests.
 
-The [OpenDAL example](examples/opendal.rs) shows how to implement a custom sink.
+The [async OpenDAL example](examples/async_opendal.rs) shows how to implement a custom sink.
 
 ---
 
