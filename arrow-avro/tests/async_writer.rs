@@ -94,11 +94,13 @@ async fn soe_does_not_reserve_ocf_block_capacity() -> Result<(), AvroError> {
     let batch = record_batch!(("id", Int32, [1]))?;
     let mut writer = WriterBuilder::new(batch.schema().as_ref().clone())
         .with_capacity(usize::MAX)
-        .build_async::<_, AvroSoeFormat>(Vec::new())
+        .build_async::<_, AvroSoeFormat>(tokio::io::BufWriter::new(Vec::new()))
         .await?;
     writer.write(&batch).await?;
-    writer.finish().await?;
-    assert!(writer.into_inner().starts_with(&SINGLE_OBJECT_MAGIC));
+    writer.flush().await?;
+    let sink = writer.into_inner();
+    assert!(sink.buffer().starts_with(&SINGLE_OBJECT_MAGIC));
+    assert!(sink.get_ref().is_empty());
     Ok(())
 }
 
@@ -126,6 +128,7 @@ async fn multipart_upload_commits_on_finish() -> Result<(), Box<dyn std::error::
     let batch = RecordBatch::try_from_iter([("id", ids)])?;
     let mut writer = AsyncAvroWriter::new(sink, batch.schema().as_ref().clone()).await?;
     writer.write(&batch).await?;
+    writer.flush().await?;
     assert!(matches!(
         store.head(&path).await,
         Err(object_store::Error::NotFound { .. })

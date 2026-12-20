@@ -872,8 +872,22 @@ pub(crate) struct RecordEncoder {
 }
 
 impl RecordEncoder {
-    pub(super) fn row_capacity_hint(&self, row_capacity: usize) -> usize {
-        row_capacity.max(self.prefix.as_ref().map_or(0, |p| p.as_slice().len()))
+    fn prefix_len(&self) -> usize {
+        self.prefix.as_ref().map_or(0, |p| p.as_slice().len())
+    }
+
+    #[cfg(feature = "async")]
+    pub(super) fn async_row_capacity(&self, schema: &ArrowSchema, hint: Option<usize>) -> usize {
+        let prefix = self.prefix_len();
+        if let Some(hint) = hint {
+            return hint.max(prefix);
+        }
+        let fields = self
+            .columns
+            .iter()
+            .filter(|col| !schema.field(col.arrow_index).data_type().is_null())
+            .count();
+        prefix + fields
     }
 
     fn prepare_for_batch<'a>(
@@ -955,7 +969,7 @@ impl RecordEncoder {
         let mut column_encoders = self.prepare_for_batch(batch)?;
         offsets.reserve(n);
         let prefix_bytes = self.prefix.as_ref().map(|p| p.as_slice());
-        let per_row_hint = self.row_capacity_hint(row_capacity);
+        let per_row_hint = row_capacity.max(self.prefix_len());
         if let Some(additional) = n
             .checked_mul(per_row_hint)
             .filter(|&a| out_len.checked_add(a).is_some())

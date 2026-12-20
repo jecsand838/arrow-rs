@@ -150,7 +150,10 @@ async fn write_file(batch: &RecordBatch) -> Result<(), AvroError> {
 
 The OCF writer groups whole batches until their uncompressed size reaches
 the configured capacity. Call `flush().await` to send a smaller block early.
-Always call `finish().await` to send the last block and complete the sink.
+SOE writers send each batch immediately, so `flush().await` has no effect.
+Neither writer flushes the sink's own buffers or commits an upload on `flush`.
+Call `finish().await` to send any remaining records and complete the sink.
+For Tokio writers, this shuts down the writer.
 For multipart uploads, pass an `object_store::buffered::BufWriter` directly
 as shown in the [object storage example](examples/object_store.rs).
 The [OpenDAL example](examples/opendal.rs) shows how to implement a custom sink.
