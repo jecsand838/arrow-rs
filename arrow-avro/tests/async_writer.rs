@@ -105,6 +105,28 @@ async fn soe_does_not_reserve_ocf_block_capacity() -> Result<(), AvroError> {
 }
 
 #[tokio::test]
+async fn projected_soe_matches_sync_writer() -> Result<(), AvroError> {
+    let batch = record_batch!(("unused", Int32, [3, 4]), ("id", Int32, [1, -1]))?;
+    let mut schema = batch.schema_ref().as_ref().clone();
+    schema.metadata.insert(
+        SCHEMA_METADATA_KEY,
+        r#"{"type":"record","name":"Row","fields":[{"name":"id","type":"int"}]}"#,
+    );
+    let builder =
+        WriterBuilder::new(schema).with_fingerprint_strategy(FingerprintStrategy::Id64(42));
+    let mut sync = builder.clone().build::<_, AvroSoeFormat>(Vec::new())?;
+    sync.write(&batch)?;
+    let expected = sync.into_inner();
+    for builder in [builder.clone(), builder.with_row_capacity(1)] {
+        let mut writer = builder.build_async::<_, AvroSoeFormat>(Vec::new()).await?;
+        writer.write(&batch).await?;
+        writer.finish().await?;
+        assert_eq!(writer.into_inner(), expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn confluent_schema_id_prefixes_each_record() -> Result<(), AvroError> {
     let batch = RecordBatch::try_from_iter([("id", create_array!(Int32, [1, -1]) as ArrayRef)])?;
     let mut writer = WriterBuilder::new(batch.schema().as_ref().clone())
@@ -155,12 +177,16 @@ async fn ocf_block_boundaries() -> Result<(), AvroError> {
     let sync = *writer.sync_marker().unwrap();
     writer.write(&batch.slice(0, 0)).await?;
     writer.write(&batch.slice(0, 1)).await?;
-    let other = record_batch!(("other", Int32, [1]))?;
-    assert!(matches!(
-        writer.write(&other).await,
-        Err(AvroError::SchemaError(_))
-    ));
-    writer.write(&batch.slice(1, 1)).await?;
+    let renamed = RecordBatch::try_from_iter([("other", Arc::clone(batch.column(0)))])?;
+    for invalid in [renamed.slice(0, 0), renamed] {
+        assert!(matches!(
+            writer.write(&invalid).await,
+            Err(AvroError::SchemaError(_))
+        ));
+    }
+    let mut second = batch.slice(1, 1);
+    second.schema_metadata_mut().insert("source", "test");
+    writer.write(&second).await?;
     writer.write(&batch.slice(2, 1)).await?;
     writer.flush().await?;
     writer.write(&batch.slice(3, 1)).await?;

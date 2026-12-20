@@ -156,6 +156,10 @@ Neither writer flushes the sink's own buffers or commits an upload on `flush`.
 Call `finish().await` to send any remaining records and complete the sink.
 For Tokio writers, this shuts down the writer.
 
+Both async writers grow their encoding buffers as needed. If you know the
+typical encoded row size, use `with_row_capacity` to reserve that many bytes
+per row for each incoming batch. Include the per-record prefix for SOE.
+
 For multipart uploads, pass an `object_store::buffered::BufWriter` directly
 as shown in the [async object storage example](examples/async_object_store.rs).
 Its `AsyncWrite` implementation copies data into upload buffers. To avoid

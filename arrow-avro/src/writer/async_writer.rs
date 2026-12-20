@@ -62,12 +62,18 @@ impl WriterBuilder {
     /// Build an async writer, validating the encoder and codec before sending header bytes.
     ///
     /// Use [`AvroOcfFormat`] for files or [`AvroSoeFormat`] for record streams.
+    /// OCF checks the uncompressed block size set by [`Self::with_capacity`]
+    /// after each batch (default 1024 bytes). Zero sends each non-empty batch
+    /// as a separate block. SOE ignores this setting.
+    ///
+    /// By default the encoding buffer grows as needed. Use [`Self::with_row_capacity`]
+    /// to reserve space per row in each incoming batch, including any SOE prefix.
     pub async fn build_async<W, F>(self, mut sink: W) -> Result<AsyncWriter<W, F>, AvroError>
     where
         W: AsyncFileWriter,
         F: AvroFormat,
     {
-        let hint = self.row_capacity;
+        let row_capacity = self.row_capacity.unwrap_or_default();
         let mut inner = self.build::<_, F>(Vec::new())?;
         let sync = inner.format.sync_marker().copied();
         if let Some(codec) = inner.compression
@@ -86,7 +92,6 @@ impl WriterBuilder {
                 )));
             }
         }
-        let row_capacity = inner.encoder.async_row_capacity(&inner.schema, hint);
         if !inner.writer.is_empty() {
             sink.write(mem::take(&mut inner.writer).into()).await?;
         }
@@ -184,7 +189,11 @@ impl<W: AsyncFileWriter, F: AvroFormat> AsyncWriter<W, F> {
     /// A schema or encoding error leaves previously buffered records intact.
     pub async fn write(&mut self, batch: &RecordBatch) -> Result<(), AvroError> {
         self.ensure_open()?;
-        self.inner.validate_batch(batch)?;
+        if batch.schema_ref().fields() != self.inner.schema.fields() {
+            return Err(AvroError::SchemaError(
+                "Schema of RecordBatch differs from Writer schema".to_string(),
+            ));
+        }
         if batch.num_rows() == 0 {
             return Ok(());
         }
@@ -333,9 +342,8 @@ impl<W: AsyncFileWriter, F: AvroFormat> AsyncWriter<W, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{FingerprintStrategy, SCHEMA_METADATA_KEY};
-    use arrow_array::{ArrayRef, FixedSizeBinaryArray, Int32Array, StructArray, record_batch};
-    use arrow_schema::{DataType, Field};
+    use crate::schema::SCHEMA_METADATA_KEY;
+    use arrow_array::{ArrayRef, Int32Array, StructArray, record_batch};
     use std::future::ready;
     use std::sync::Arc;
 
@@ -357,6 +365,7 @@ mod tests {
         let batch = RecordBatch::try_from_iter([("id", ids)])?;
         let mut writer = WriterBuilder::new(batch.schema_ref().as_ref().clone())
             .with_capacity(64 * 1024)
+            .with_row_capacity(1)
             .build_async::<_, AvroOcfFormat>(Chunks(Vec::new()))
             .await?;
         let sync = *writer.sync_marker().unwrap();
@@ -386,81 +395,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn row_hint_counts_only_encoded_fields_and_prefix() -> Result<(), AvroError> {
-        let mut schema = Schema::new(vec![
-            Field::new("unused", DataType::Int32, false),
-            Field::new("id", DataType::Int32, false),
-            Field::new("empty", DataType::Null, true),
-        ]);
-        schema.metadata.insert(
-            SCHEMA_METADATA_KEY,
-            r#"{"type":"record","name":"Row","fields":[{"name":"empty","type":"null"},{"name":"id","type":"int"}]}"#,
-        );
-        let writer = AsyncAvroWriter::new(Vec::new(), schema.clone()).await?;
-        assert_eq!(writer.row_capacity, 1);
-        for (strategy, hint, expected) in [
-            (FingerprintStrategy::Rabin, None, 11),
-            (FingerprintStrategy::Id(42), None, 6),
-            (FingerprintStrategy::Id64(42), None, 10),
-            (FingerprintStrategy::Rabin, Some(0), 10),
-            (FingerprintStrategy::Id(42), Some(1), 5),
-            (FingerprintStrategy::Id64(42), Some(16), 16),
-        ] {
-            let mut builder =
-                WriterBuilder::new(schema.clone()).with_fingerprint_strategy(strategy);
-            if let Some(hint) = hint {
-                builder = builder.with_row_capacity(hint);
-            }
-            let writer = builder.build_async::<_, AvroSoeFormat>(Vec::new()).await?;
-            assert_eq!(writer.row_capacity, expected);
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn zero_width_fields_reserve_only_their_union_tags() -> Result<(), AvroError> {
-        for nullable in [false, true] {
-            let fixed = FixedSizeBinaryArray::try_new_with_len(0, Default::default(), None, 64)?;
-            let empty = Arc::new(StructArray::new_empty_fields(64, None)) as ArrayRef;
-            let child = Arc::new(Field::new("child", empty.data_type().clone(), nullable));
-            let nested = Arc::new(StructArray::from(vec![(child, empty.clone())])) as ArrayRef;
-            let batch = RecordBatch::try_from_iter_with_nullable([
-                ("direct", empty, nullable),
-                ("nested", nested, false),
-                ("fixed", Arc::new(fixed), nullable),
-            ])?;
-            let schema = batch.schema_ref().as_ref().clone();
-            let mut writer = AsyncAvroWriter::new(Vec::new(), schema).await?;
-            writer.write(&batch).await?;
-            let row_bytes = 3 * usize::from(nullable);
-            assert_eq!(writer.row_capacity, row_bytes);
-            assert_eq!(
-                writer.inner.writer.len(),
-                MAX_BLOCK_HEADER_LEN + 64 * row_bytes
-            );
-            writer.finish().await?;
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn run_end_encoded_nulls_reserve_no_payload() -> Result<(), AvroError> {
-        use arrow_array::{NullArray, RunArray, types::Int32Type};
-
-        let run = RunArray::<Int32Type>::try_new(&Int32Array::from(vec![64]), &NullArray::new(1))?;
-        let batch = RecordBatch::try_from_iter([("run", Arc::new(run) as ArrayRef)])?;
-        let mut schema = batch.schema_ref().as_ref().clone();
-        schema.metadata.insert(
-            SCHEMA_METADATA_KEY,
-            r#"{"type":"record","name":"Row","fields":[{"name":"run","type":{
-                "type":"null","logicalType":"arrow.run-end-encoded","arrow.runEndIndexBits":32
-            }}]}"#,
-        );
-        let mut writer = AsyncAvroWriter::new(Vec::new(), schema).await?;
+    async fn ocf_writes_row_count_for_empty_records() -> Result<(), AvroError> {
+        let empty = Arc::new(StructArray::new_empty_fields(64, None)) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("empty", empty)])?;
+        let mut writer =
+            AsyncAvroWriter::new(Vec::new(), batch.schema_ref().as_ref().clone()).await?;
+        let sync = *writer.sync_marker().unwrap();
+        let header_len = writer.sink.len();
         writer.write(&batch).await?;
-        assert_eq!(writer.row_capacity, 0);
-        assert_eq!(writer.inner.writer.len(), MAX_BLOCK_HEADER_LEN);
-        writer.finish().await
+        writer.finish().await?;
+        let bytes = writer.into_inner();
+        let block = &bytes[header_len..];
+        // 64 records, zero payload bytes, then the sync marker.
+        assert_eq!(block.strip_suffix(&sync).unwrap(), [128, 1, 0]);
+        Ok(())
     }
 
     #[cfg(feature = "deflate")]
@@ -468,7 +416,7 @@ mod tests {
     async fn compressed_blocks_reuse_scratch_across_size_changes() -> Result<(), AvroError> {
         let ids = Arc::new(Int32Array::from(vec![1; 65_537])) as ArrayRef;
         let batch = RecordBatch::try_from_iter([("id", ids)])?;
-        for hint in [1, 8] {
+        for hint in [0, 1, 8] {
             let mut writer = WriterBuilder::new(batch.schema_ref().as_ref().clone())
                 .with_compression(Some(CompressionCodec::Deflate))
                 .with_capacity(0)

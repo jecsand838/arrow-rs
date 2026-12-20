@@ -872,49 +872,6 @@ pub(crate) struct RecordEncoder {
 }
 
 impl RecordEncoder {
-    fn prefix_len(&self) -> usize {
-        self.prefix.as_ref().map_or(0, |p| p.as_slice().len())
-    }
-
-    #[cfg(feature = "async")]
-    pub(super) fn async_row_capacity(&self, schema: &ArrowSchema, hint: Option<usize>) -> usize {
-        fn emits_bytes(binding: &FieldBinding, fields: &arrow_schema::Fields) -> bool {
-            binding.nullability.is_some()
-                || value_emits_bytes(&binding.plan, fields[binding.arrow_index].data_type())
-        }
-
-        fn value_emits_bytes(plan: &FieldPlan, data_type: &DataType) -> bool {
-            match (plan, data_type) {
-                (_, DataType::Null | DataType::FixedSizeBinary(0)) => false,
-                (FieldPlan::Struct { bindings }, DataType::Struct(children)) => {
-                    bindings.iter().any(|child| emits_bytes(child, children))
-                }
-                (
-                    FieldPlan::RunEndEncoded {
-                        values_nullability,
-                        value_plan,
-                    },
-                    DataType::RunEndEncoded(_, values),
-                ) => {
-                    values_nullability.is_some()
-                        || value_emits_bytes(value_plan, values.data_type())
-                }
-                _ => true,
-            }
-        }
-
-        let prefix = self.prefix_len();
-        if let Some(hint) = hint {
-            return hint.max(prefix);
-        }
-        let fields = self
-            .columns
-            .iter()
-            .filter(|col| emits_bytes(col, schema.fields()))
-            .count();
-        prefix + fields
-    }
-
     fn prepare_for_batch<'a>(
         &'a self,
         batch: &'a RecordBatch,
@@ -994,7 +951,8 @@ impl RecordEncoder {
         let mut column_encoders = self.prepare_for_batch(batch)?;
         offsets.reserve(n);
         let prefix_bytes = self.prefix.as_ref().map(|p| p.as_slice());
-        let per_row_hint = row_capacity.max(self.prefix_len());
+        let prefix_len = prefix_bytes.map_or(0, |p| p.len());
+        let per_row_hint = row_capacity.max(prefix_len);
         if let Some(additional) = n
             .checked_mul(per_row_hint)
             .filter(|&a| out_len.checked_add(a).is_some())
