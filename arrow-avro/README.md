@@ -164,6 +164,11 @@ owned `Bytes` chunk to `BufWriter::put`. Buffering many small chunks this
 way can increase memory use by retaining their backing allocations and
 per-chunk metadata.
 
+OCF framing transfers each payload to the sink without copying it.
+Snappy reserves space for the maximum compressed size. For highly
+compressible data, a sink that keeps the resulting `Bytes` can retain
+much more memory than the compressed block length suggests.
+
 The [OpenDAL example](examples/opendal.rs) shows how to implement a custom sink.
 
 ---

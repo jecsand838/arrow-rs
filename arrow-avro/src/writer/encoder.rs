@@ -878,6 +878,18 @@ impl RecordEncoder {
 
     #[cfg(feature = "async")]
     pub(super) fn async_row_capacity(&self, schema: &ArrowSchema, hint: Option<usize>) -> usize {
+        fn emits_bytes(binding: &FieldBinding, fields: &arrow_schema::Fields) -> bool {
+            if binding.nullability.is_some() {
+                return true;
+            }
+            match (&binding.plan, fields[binding.arrow_index].data_type()) {
+                (FieldPlan::Struct { bindings }, DataType::Struct(children)) => {
+                    bindings.iter().any(|child| emits_bytes(child, children))
+                }
+                (_, data_type) => !data_type.is_null(),
+            }
+        }
+
         let prefix = self.prefix_len();
         if let Some(hint) = hint {
             return hint.max(prefix);
@@ -885,10 +897,7 @@ impl RecordEncoder {
         let fields = self
             .columns
             .iter()
-            .filter(|col| match &col.plan {
-                FieldPlan::Struct { bindings } if bindings.is_empty() => col.nullability.is_some(),
-                _ => !schema.field(col.arrow_index).data_type().is_null(),
-            })
+            .filter(|col| emits_bytes(col, schema.fields()))
             .count();
         prefix + fields
     }
