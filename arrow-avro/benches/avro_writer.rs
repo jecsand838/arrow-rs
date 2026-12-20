@@ -12,7 +12,12 @@ use arrow_array::{
 };
 #[cfg(feature = "small_decimals")]
 use arrow_array::{Decimal32Array, Decimal64Array};
-use arrow_avro::writer::AvroWriter;
+#[cfg(feature = "snappy")]
+use arrow_avro::compression::CompressionCodec;
+#[cfg(feature = "async")]
+use arrow_avro::errors::AvroError;
+use arrow_avro::writer::format::AvroOcfFormat;
+use arrow_avro::writer::{AvroWriter, WriterBuilder};
 use arrow_buffer::{Buffer, i256};
 use arrow_schema::{DataType, Field, IntervalUnit, Schema, TimeUnit, UnionFields, UnionMode};
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
@@ -21,7 +26,8 @@ use rand::{
     distr::uniform::{SampleRange, SampleUniform},
     rngs::StdRng,
 };
-use std::io::Cursor;
+use std::hint::black_box;
+use std::io::{self, Cursor};
 use std::sync::Arc;
 use std::time::Duration;
 use std::{collections::HashMap, sync::LazyLock};
@@ -804,7 +810,98 @@ fn bench_writer_scenario(c: &mut Criterion, name: &str, data_sets: &[RecordBatch
     group.finish();
 }
 
+// Keep the encoded bytes observable without timing file I/O or a copy in the sink.
+struct BlackBoxSink;
+
+impl io::Write for BlackBoxSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        black_box(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "async")]
+impl arrow_avro::writer::AsyncFileWriter for BlackBoxSink {
+    fn write(&mut self, bytes: bytes::Bytes) -> impl Future<Output = Result<(), AvroError>> {
+        black_box(bytes);
+        std::future::ready(Ok(()))
+    }
+
+    fn complete(&mut self) -> impl Future<Output = Result<(), AvroError>> {
+        std::future::ready(Ok(()))
+    }
+}
+
+fn bench_ocf_blocks(c: &mut Criterion) {
+    let mut group = c.benchmark_group("write-OCF");
+    group.sample_size(20);
+    for rows in [64, 65_536] {
+        let mut rng = rng_for(0x5712_07F8, rows);
+        let strings = StringArray::from_iter((0..rows).map(|_| {
+            rng.random_bool(0.75)
+                .then(|| rand_ascii_string(&mut rng, 0, 255))
+        }));
+        group.throughput(Throughput::Elements(rows as u64));
+        for (name, values) in [
+            ("fixed16", Arc::new(make_fixed16_array(rows)) as ArrayRef),
+            ("utf8", Arc::new(strings)),
+        ] {
+            let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+            let mut bench = |label: &str, codec| {
+                let builder =
+                    WriterBuilder::new(batch.schema_ref().as_ref().clone()).with_compression(codec);
+                let id = |mode: &str| BenchmarkId::new(format!("{mode}-{name}-{label}"), rows);
+                group.bench_function(id("sync"), |b| {
+                    b.iter_batched_ref(
+                        || {
+                            builder
+                                .clone()
+                                .build::<_, AvroOcfFormat>(BlackBoxSink)
+                                .unwrap()
+                        },
+                        |writer| {
+                            writer.write(&batch).unwrap();
+                            writer.finish().unwrap();
+                        },
+                        BatchSize::SmallInput,
+                    )
+                });
+                #[cfg(feature = "async")]
+                group.bench_function(id("async"), |b| {
+                    use futures::executor::block_on;
+                    b.iter_batched_ref(
+                        || {
+                            block_on(
+                                builder
+                                    .clone()
+                                    .build_async::<_, AvroOcfFormat>(BlackBoxSink),
+                            )
+                            .unwrap()
+                        },
+                        |writer| {
+                            block_on(async {
+                                writer.write(&batch).await.unwrap();
+                                writer.finish().await.unwrap();
+                            })
+                        },
+                        BatchSize::SmallInput,
+                    )
+                });
+            };
+            bench("plain", None);
+            #[cfg(feature = "snappy")]
+            bench("snappy", Some(CompressionCodec::Snappy));
+        }
+    }
+    group.finish();
+}
+
 fn criterion_benches(c: &mut Criterion) {
+    bench_ocf_blocks(c);
     bench_writer_scenario(c, "write-Boolean", &BOOLEAN_DATA);
     bench_writer_scenario(c, "write-Int32", &INT32_DATA);
     bench_writer_scenario(c, "write-Int64", &INT64_DATA);
