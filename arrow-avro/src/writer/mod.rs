@@ -383,8 +383,9 @@ impl WriterBuilder {
     ///
     /// This setting affects [`Encoder`] and async writers.
     /// It is used as a hint to reduce reallocations when the typical encoded row size is known.
-    /// Async writers default to one byte per encoded field of a non-null data type
-    /// plus the per-record prefix. An explicit hint includes the prefix.
+    /// Async writers default to one byte per encoded field plus the per-record
+    /// prefix, skipping `Null` fields and required empty structs.
+    /// An explicit hint includes the prefix.
     /// Both encoders reserve at least the size of the prefix.
     pub fn with_row_capacity(mut self, capacity: usize) -> Self {
         self.row_capacity = Some(capacity);

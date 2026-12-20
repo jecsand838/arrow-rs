@@ -14,6 +14,8 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 // The OCF row and byte counts each take at most ten bytes as Avro longs.
 const MAX_BLOCK_HEADER_LEN: usize = 20;
+// Keep small compression buffers reusable even when block sizes fluctuate.
+const MIN_SCRATCH_LIMIT: usize = 64 * 1024;
 
 fn block_header(
     buf: &mut [u8; MAX_BLOCK_HEADER_LEN],
@@ -235,10 +237,18 @@ impl<W: AsyncFileWriter, F: AvroFormat> AsyncWriter<W, F> {
         self.state = State::Failed;
         if let Some(sync) = &self.sync {
             let mut buf = [0; MAX_BLOCK_HEADER_LEN];
+            let mut scratch = Vec::new();
             let (mut data, start) = match self.inner.compression {
                 Some(codec) => {
-                    let data = codec.compress(&self.inner.writer)?;
-                    self.inner.writer.clear();
+                    scratch = mem::take(&mut self.inner.writer);
+                    let data = codec.compress(&scratch)?;
+                    // Allow for Vec's geometric growth, but retire a previous outlier.
+                    let limit = scratch.len().saturating_mul(2).max(MIN_SCRATCH_LIMIT);
+                    if scratch.capacity() > limit {
+                        scratch = Vec::new();
+                    } else {
+                        scratch.clear();
+                    }
                     let header = block_header(&mut buf, self.buffered_rows, data.len())?;
                     self.sink.write(Bytes::copy_from_slice(header)).await?;
                     (data, 0)
@@ -265,6 +275,7 @@ impl<W: AsyncFileWriter, F: AvroFormat> AsyncWriter<W, F> {
             if !marker_fits {
                 self.sink.write(sync.clone()).await?;
             }
+            self.inner.writer = scratch;
         } else if !self.inner.writer.is_empty() {
             self.sink
                 .write(mem::take(&mut self.inner.writer).into())
@@ -284,6 +295,7 @@ impl<W: AsyncFileWriter, F: AvroFormat> AsyncWriter<W, F> {
             return Ok(());
         }
         self.flush().await?;
+        self.inner.writer = Vec::new();
         self.state = State::Failed;
         self.sink.complete().await?;
         self.state = State::Finished;
@@ -300,7 +312,7 @@ impl<W: AsyncFileWriter, F: AvroFormat> AsyncWriter<W, F> {
 mod tests {
     use super::*;
     use crate::schema::{FingerprintStrategy, SCHEMA_METADATA_KEY};
-    use arrow_array::{ArrayRef, Int32Array, record_batch};
+    use arrow_array::{ArrayRef, Int32Array, StructArray, record_batch};
     use arrow_schema::{DataType, Field};
     use std::future::ready;
     use std::sync::Arc;
@@ -380,6 +392,51 @@ mod tests {
             let writer = builder.build_async::<_, AvroSoeFormat>(Vec::new()).await?;
             assert_eq!(writer.row_capacity, expected);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_struct_reserves_only_the_optional_union_tag() -> Result<(), AvroError> {
+        for nullable in [false, true] {
+            let empty = Arc::new(StructArray::new_empty_fields(64, None)) as ArrayRef;
+            let batch = RecordBatch::try_from_iter_with_nullable([("s", empty, nullable)])?;
+            let schema = batch.schema_ref().as_ref().clone();
+            let mut writer = AsyncAvroWriter::new(Vec::new(), schema).await?;
+            writer.write(&batch).await?;
+            let row_bytes = usize::from(nullable);
+            assert_eq!(writer.row_capacity, row_bytes);
+            assert_eq!(
+                writer.inner.writer.len(),
+                MAX_BLOCK_HEADER_LEN + 64 * row_bytes
+            );
+            writer.finish().await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "deflate")]
+    #[tokio::test]
+    async fn compressed_blocks_reuse_and_release_scratch() -> Result<(), AvroError> {
+        let wide = "x".repeat(256 * 1024);
+        let batch = record_batch!(("s", Utf8, [wide.as_str(), "a"]))?;
+        let mut writer = WriterBuilder::new(batch.schema_ref().as_ref().clone())
+            .with_compression(Some(crate::compression::CompressionCodec::Deflate))
+            .with_capacity(0)
+            .build_async::<_, AvroOcfFormat>(tokio::io::sink())
+            .await?;
+        let large = batch.slice(0, 1);
+        let small = batch.slice(1, 1);
+        writer.write(&large).await?;
+        let capacity = writer.inner.writer.capacity();
+        assert!(capacity >= wide.len());
+        writer.write(&large).await?;
+        assert_eq!(writer.inner.writer.capacity(), capacity);
+        writer.write(&small).await?;
+        assert!(writer.inner.writer.capacity() < wide.len());
+        writer.write(&small).await?;
+        assert!(writer.inner.writer.capacity() > 0);
+        writer.finish().await?;
+        assert_eq!(writer.inner.writer.capacity(), 0);
         Ok(())
     }
 

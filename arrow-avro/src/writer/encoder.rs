@@ -885,7 +885,10 @@ impl RecordEncoder {
         let fields = self
             .columns
             .iter()
-            .filter(|col| !schema.field(col.arrow_index).data_type().is_null())
+            .filter(|col| match &col.plan {
+                FieldPlan::Struct { bindings } if bindings.is_empty() => col.nullability.is_some(),
+                _ => !schema.field(col.arrow_index).data_type().is_null(),
+            })
             .count();
         prefix + fields
     }

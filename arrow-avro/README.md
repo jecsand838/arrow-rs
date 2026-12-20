@@ -130,7 +130,8 @@ the example on the `AsyncFileReader` trait documentation.
 
 Use `AsyncAvroWriter` for OCF files and `AsyncAvroStreamWriter` for SOE
 streams. Both accept Tokio `AsyncWrite` sinks and custom `AsyncFileWriter`
-implementations.
+implementations. Enable Tokio's `fs` feature to use `tokio::fs::File` in
+this example.
 
 ```rust
 use arrow_array::RecordBatch;
@@ -154,8 +155,15 @@ SOE writers send each batch immediately, so `flush().await` has no effect.
 Neither writer flushes the sink's own buffers or commits an upload on `flush`.
 Call `finish().await` to send any remaining records and complete the sink.
 For Tokio writers, this shuts down the writer.
+
 For multipart uploads, pass an `object_store::buffered::BufWriter` directly
 as shown in the [object storage example](examples/object_store.rs).
+Its `AsyncWrite` implementation copies data into upload buffers. To avoid
+this copy, implement `AsyncFileWriter` on a local wrapper and pass each
+owned `Bytes` chunk to `BufWriter::put`. Buffering many small chunks this
+way can increase memory use by retaining their backing allocations and
+per-chunk metadata.
+
 The [OpenDAL example](examples/opendal.rs) shows how to implement a custom sink.
 
 ---
