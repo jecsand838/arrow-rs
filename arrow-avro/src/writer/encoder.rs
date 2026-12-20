@@ -879,14 +879,27 @@ impl RecordEncoder {
     #[cfg(feature = "async")]
     pub(super) fn async_row_capacity(&self, schema: &ArrowSchema, hint: Option<usize>) -> usize {
         fn emits_bytes(binding: &FieldBinding, fields: &arrow_schema::Fields) -> bool {
-            if binding.nullability.is_some() {
-                return true;
-            }
-            match (&binding.plan, fields[binding.arrow_index].data_type()) {
+            binding.nullability.is_some()
+                || value_emits_bytes(&binding.plan, fields[binding.arrow_index].data_type())
+        }
+
+        fn value_emits_bytes(plan: &FieldPlan, data_type: &DataType) -> bool {
+            match (plan, data_type) {
+                (_, DataType::Null | DataType::FixedSizeBinary(0)) => false,
                 (FieldPlan::Struct { bindings }, DataType::Struct(children)) => {
                     bindings.iter().any(|child| emits_bytes(child, children))
                 }
-                (_, data_type) => !data_type.is_null(),
+                (
+                    FieldPlan::RunEndEncoded {
+                        values_nullability,
+                        value_plan,
+                    },
+                    DataType::RunEndEncoded(_, values),
+                ) => {
+                    values_nullability.is_some()
+                        || value_emits_bytes(value_plan, values.data_type())
+                }
+                _ => true,
             }
         }
 

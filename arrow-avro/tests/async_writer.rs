@@ -278,6 +278,36 @@ async fn cancelled_ocf_block_cannot_be_replayed() -> Result<(), AvroError> {
     Ok(())
 }
 
+#[tokio::test]
+async fn cancelled_completion_cannot_be_retried() -> Result<(), AvroError> {
+    struct PendingCommit {
+        attempts: usize,
+    }
+
+    impl AsyncFileWriter for PendingCommit {
+        fn write(&mut self, _: Bytes) -> impl Future<Output = Result<(), AvroError>> {
+            assert_eq!(self.attempts, 0);
+            ready(Ok(()))
+        }
+
+        async fn complete(&mut self) -> Result<(), AvroError> {
+            self.attempts += 1;
+            std::future::pending().await
+        }
+    }
+
+    let batch = record_batch!(("id", Int32, [1]))?;
+    let sink = PendingCommit { attempts: 0 };
+    let mut writer = AsyncAvroWriter::new(sink, batch.schema().as_ref().clone()).await?;
+    writer.write(&batch).await?;
+    assert!(writer.finish().now_or_never().is_none());
+    assert!(matches!(writer.finish().now_or_never(), Some(Err(_))));
+    assert!(writer.write(&batch).await.is_err());
+    assert!(writer.flush().await.is_err());
+    assert_eq!(writer.into_inner().attempts, 1);
+    Ok(())
+}
+
 #[test]
 fn sink_futures_are_send() {
     fn assert_send(_: impl Send) {}
