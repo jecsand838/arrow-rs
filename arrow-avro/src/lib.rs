@@ -191,9 +191,9 @@
 //! The [`writer`] module provides `AsyncAvroWriter` for OCF files and
 //! `AsyncAvroStreamWriter` for SOE streams. Both accept Tokio `AsyncWrite` sinks,
 //! including `object_store::buffered::BufWriter`, or a custom `AsyncFileWriter`.
-//! Configure compression, block capacity or schema fingerprints with
-//! `WriterBuilder::build_async`. Call `finish().await` to deliver the
-//! last block and finalize the output.
+//! Configure compression, initial buffer capacity or schema fingerprints with
+//! `WriterBuilder::build_async`. Each write sends one batch to the sink.
+//! Call `finish().await` to finalize the output.
 //!
 //! ---
 //!

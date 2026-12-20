@@ -4,7 +4,7 @@
 
 #![cfg(feature = "async")]
 
-use arrow_array::{ArrayRef, Int64Array, RecordBatch, create_array, record_batch};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StructArray, create_array, record_batch};
 use arrow_avro::compression::CompressionCodec;
 use arrow_avro::errors::AvroError;
 use arrow_avro::reader::{AsyncAvroFileReader, ReaderBuilder, read_header_info};
@@ -44,14 +44,31 @@ async fn ocf_round_trip_with_sync_and_async_readers() -> Result<(), AvroError> {
         #[cfg(all(feature = "xz", not(miri)))]
         Some(CompressionCodec::Xz),
     ] {
-        let mut writer = WriterBuilder::new(batch.schema().as_ref().clone())
-            .with_compression(codec)
-            .with_capacity(0)
+        let builder = WriterBuilder::new(batch.schema().as_ref().clone()).with_compression(codec);
+        let mut writer = builder
+            .clone()
             .build_async::<_, AvroOcfFormat>(Vec::new())
             .await?;
+        let marker = *writer.sync_marker().unwrap();
         writer.write_batches(&[&expected[0], &expected[1]]).await?;
         writer.finish().await?;
         let bytes = writer.into_inner();
+
+        // Each file has a random sync marker. Compare the rest of each block byte for byte.
+        let header = read_header_info(bytes.as_slice())?;
+        assert_eq!(header.sync(), marker);
+        let header_len = header.header_len() as usize;
+        let mut blocks = &bytes[header_len..];
+        for batch in &expected {
+            let mut sync = builder.clone().build::<_, AvroOcfFormat>(Vec::new())?;
+            sync.write(batch)?;
+            let marker = *sync.sync_marker().unwrap();
+            let data = sync.into_inner();
+            let block = data[header_len..].strip_suffix(&marker).unwrap();
+            blocks = blocks.strip_prefix(block).unwrap();
+            blocks = blocks.strip_prefix(&header.sync()).unwrap();
+        }
+        assert!(blocks.is_empty());
 
         let reader = ReaderBuilder::new()
             .with_batch_size(2)
@@ -90,10 +107,11 @@ async fn single_object_round_trip() -> Result<(), AvroError> {
 }
 
 #[tokio::test]
-async fn soe_does_not_reserve_ocf_block_capacity() -> Result<(), AvroError> {
+async fn soe_ignores_capacity_hints_and_flush_leaves_sink_buffered() -> Result<(), AvroError> {
     let batch = record_batch!(("id", Int32, [1]))?;
     let mut writer = WriterBuilder::new(batch.schema().as_ref().clone())
         .with_capacity(usize::MAX)
+        .with_row_capacity(usize::MAX)
         .build_async::<_, AvroSoeFormat>(tokio::io::BufWriter::new(Vec::new()))
         .await?;
     writer.write(&batch).await?;
@@ -116,13 +134,10 @@ async fn projected_soe_matches_sync_writer() -> Result<(), AvroError> {
         WriterBuilder::new(schema).with_fingerprint_strategy(FingerprintStrategy::Id64(42));
     let mut sync = builder.clone().build::<_, AvroSoeFormat>(Vec::new())?;
     sync.write(&batch)?;
-    let expected = sync.into_inner();
-    for builder in [builder.clone(), builder.with_row_capacity(1)] {
-        let mut writer = builder.build_async::<_, AvroSoeFormat>(Vec::new()).await?;
-        writer.write(&batch).await?;
-        writer.finish().await?;
-        assert_eq!(writer.into_inner(), expected);
-    }
+    let mut writer = builder.build_async::<_, AvroSoeFormat>(Vec::new()).await?;
+    writer.write(&batch).await?;
+    writer.finish().await?;
+    assert_eq!(writer.into_inner(), sync.into_inner());
     Ok(())
 }
 
@@ -166,16 +181,26 @@ async fn multipart_upload_commits_on_finish() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+fn assert_ocf_blocks(data: &[u8], expected: &[&[u8]]) -> Result<(), AvroError> {
+    let header = read_header_info(data)?;
+    let mut blocks = &data[header.header_len() as usize..];
+    for &block in expected {
+        blocks = blocks.strip_prefix(block).unwrap();
+        blocks = blocks.strip_prefix(&header.sync()).unwrap();
+    }
+    assert!(blocks.is_empty());
+    Ok(())
+}
+
 #[tokio::test]
-async fn ocf_block_boundaries() -> Result<(), AvroError> {
+async fn ocf_writes_one_block_per_batch() -> Result<(), AvroError> {
     let batch =
         RecordBatch::try_from_iter([("id", create_array!(Int32, [1, 2, 3, 4]) as ArrayRef)])?;
     let mut writer = WriterBuilder::new(batch.schema().as_ref().clone())
-        .with_capacity(2)
+        .with_capacity(64 * 1024)
+        .with_row_capacity(usize::MAX)
         .build_async::<_, AvroOcfFormat>(Vec::new())
         .await?;
-    let sync = *writer.sync_marker().unwrap();
-    writer.write(&batch.slice(0, 0)).await?;
     writer.write(&batch.slice(0, 1)).await?;
     let renamed = RecordBatch::try_from_iter([("other", Arc::clone(batch.column(0)))])?;
     for invalid in [renamed.slice(0, 0), renamed] {
@@ -187,24 +212,31 @@ async fn ocf_block_boundaries() -> Result<(), AvroError> {
     let mut second = batch.slice(1, 1);
     second.schema_metadata_mut().insert("source", "test");
     writer.write(&second).await?;
-    writer.write(&batch.slice(2, 1)).await?;
     writer.flush().await?;
-    writer.write(&batch.slice(3, 1)).await?;
+    writer.write(&batch.slice(2, 2)).await?;
     writer.finish().await?;
     writer.finish().await?;
     assert!(writer.write(&batch).await.is_err());
 
-    let data = writer.into_inner();
-    let header = read_header_info(data.as_slice())?;
-    assert_eq!(header.sync(), sync);
     // Each block starts with zigzag-encoded row and byte counts.
-    let mut blocks = &data[header.header_len() as usize..];
-    for expected in [&[4, 4, 2, 4][..], &[2, 2, 6], &[2, 2, 8]] {
-        blocks = blocks.strip_prefix(expected).unwrap();
-        blocks = blocks.strip_prefix(&sync).unwrap();
-    }
-    assert!(blocks.is_empty());
-    Ok(())
+    assert_ocf_blocks(
+        &writer.into_inner(),
+        &[&[2, 2, 2], &[2, 2, 4], &[4, 4, 6, 8]],
+    )
+}
+
+#[tokio::test]
+async fn ocf_writes_empty_batches_and_zero_byte_records() -> Result<(), AvroError> {
+    let empty = Arc::new(StructArray::new_empty_fields(64, None)) as ArrayRef;
+    let batch = RecordBatch::try_from_iter([("empty", empty)])?;
+    let mut writer = WriterBuilder::new(batch.schema().as_ref().clone())
+        .with_capacity(0)
+        .build_async::<_, AvroOcfFormat>(Vec::new())
+        .await?;
+    writer.write_batches(&[&batch.slice(0, 0), &batch]).await?;
+    writer.finish().await?;
+    // Both payloads are empty, but the second block has 64 records.
+    assert_ocf_blocks(&writer.into_inner(), &[&[0, 0], &[128, 1, 0]])
 }
 
 #[tokio::test]
@@ -245,7 +277,7 @@ async fn invalid_configuration_leaves_sink_untouched() -> Result<(), AvroError> 
 }
 
 #[tokio::test]
-async fn encoding_error_preserves_pending_records() -> Result<(), AvroError> {
+async fn encoding_error_discards_only_the_failed_batch() -> Result<(), AvroError> {
     let batch = record_batch!(("t", Second32, [0, 2, i32::MAX]))?;
     let mut schema = batch.schema().as_ref().clone();
     // Force conversion to milliseconds even when avro_custom_types supports seconds.
@@ -253,19 +285,29 @@ async fn encoding_error_preserves_pending_records() -> Result<(), AvroError> {
         SCHEMA_METADATA_KEY,
         r#"{"type":"record","name":"Row","fields":[{"name":"t","type":{"type":"int","logicalType":"time-millis"}}]}"#,
     );
-    let mut writer = AsyncAvroWriter::new(Vec::new(), schema).await?;
-    writer.write(&batch.slice(0, 1)).await?;
+    let good = batch.slice(0, 1);
+    let bad = batch.slice(1, 2);
+    let mut writer = AsyncAvroWriter::new(Vec::new(), schema.clone()).await?;
+    writer.write(&good).await?;
     assert!(matches!(
-        writer.write(&batch.slice(1, 2)).await,
+        writer.write(&bad).await,
         Err(AvroError::InvalidArgument(_))
     ));
-    writer.write(&batch.slice(0, 1)).await?;
+    writer.write(&good).await?;
     writer.finish().await?;
-    let data = writer.into_inner();
-    let header = read_header_info(data.as_slice())?;
-    let block = &data[header.header_len() as usize..];
-    // Two rows, two bytes, and two zero values, all zigzag encoded.
-    assert_eq!(block.strip_suffix(&header.sync()).unwrap(), &[4, 4, 0, 0]);
+    assert_ocf_blocks(&writer.into_inner(), &[&[2, 2, 0], &[2, 2, 0]])?;
+
+    let mut writer = AsyncAvroStreamWriter::new(Vec::new(), schema.clone()).await?;
+    writer.write(&good).await?;
+    assert!(matches!(
+        writer.write(&bad).await,
+        Err(AvroError::InvalidArgument(_))
+    ));
+    writer.write(&good).await?;
+    writer.finish().await?;
+    let mut sync = WriterBuilder::new(schema).build::<_, AvroSoeFormat>(Vec::new())?;
+    sync.write_batches(&[&good, &good])?;
+    assert_eq!(writer.into_inner(), sync.into_inner());
     Ok(())
 }
 
@@ -291,12 +333,12 @@ async fn cancelled_ocf_block_cannot_be_replayed() -> Result<(), AvroError> {
     // Leave room for the row count and byte count, so the payload write blocks.
     let (sink, mut reader) = tokio::io::duplex(header_len + 2);
     let mut writer = AsyncAvroWriter::new(sink, schema).await?;
-    assert!(matches!(writer.write(&batch).now_or_never(), Some(Ok(()))));
-    assert!(writer.flush().now_or_never().is_none());
+    assert!(writer.write(&batch).now_or_never().is_none());
 
     let mut sent = vec![0; header_len + 2];
     assert_eq!(reader.read(&mut sent).await?, sent.len());
     assert_eq!(&sent[header_len..], &[2, 2]);
+    assert!(matches!(writer.write(&batch).now_or_never(), Some(Err(_))));
     assert!(matches!(writer.flush().now_or_never(), Some(Err(_))));
     assert!(matches!(writer.finish().now_or_never(), Some(Err(_))));
     drop(writer);
@@ -350,12 +392,12 @@ async fn sink_errors_are_terminal() -> Result<(), AvroError> {
     let schema = batch.schema().as_ref().clone();
     let (sink, reader) = tokio::io::duplex(1024);
     let mut writer = AsyncAvroWriter::new(sink, schema.clone()).await?;
-    writer.write(&batch).await?;
     drop(reader);
     assert!(matches!(
-        writer.finish().await,
+        writer.write(&batch).await,
         Err(AvroError::IoError(_, _))
     ));
+    assert!(writer.write(&batch).await.is_err());
     assert!(writer.finish().await.is_err());
 
     struct FailingSink;

@@ -149,16 +149,15 @@ async fn write_file(batch: &RecordBatch) -> Result<(), AvroError> {
 }
 ```
 
-The OCF writer groups whole batches until their uncompressed size reaches
-the configured capacity. Call `flush().await` to send a smaller block early.
-SOE writers send each batch immediately, so `flush().await` has no effect.
-Neither writer flushes the sink's own buffers or commits an upload on `flush`.
-Call `finish().await` to send any remaining records and complete the sink.
-For Tokio writers, this shuts down the writer.
+Each `write().await` sends one OCF block or a batch of SOE records to the
+sink. As with the synchronous writer, `with_capacity` sets the initial
+size of the OCF encoding buffer. It does not change block boundaries.
+The `with_row_capacity` hint applies only to the standalone `Encoder`.
 
-Both async writers grow their encoding buffers as needed. If you know the
-typical encoded row size, use `with_row_capacity` to reserve that many bytes
-per row for each incoming batch. Include the per-record prefix for SOE.
+There is no pending batch for `flush().await` to send. It checks that the
+writer is open and leaves the sink's own buffers untouched. Call
+`finish().await` to complete the sink. For Tokio writers, this shuts down
+the writer.
 
 For multipart uploads, pass an `object_store::buffered::BufWriter` directly
 as shown in the [async object storage example](examples/async_object_store.rs).
@@ -167,11 +166,6 @@ this copy, implement `AsyncFileWriter` on a local wrapper and pass each
 owned `Bytes` chunk to `BufWriter::put`. Buffering many small chunks this
 way can increase memory use by retaining their backing allocations and
 per-chunk metadata.
-
-OCF framing transfers each payload to the sink without copying it.
-Snappy reserves space for the maximum compressed size. For highly
-compressible data, a sink that keeps the resulting `Bytes` can retain
-much more memory than the compressed block length suggests.
 
 The [async OpenDAL example](examples/async_opendal.rs) shows how to implement a custom sink.
 
