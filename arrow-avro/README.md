@@ -130,19 +130,20 @@ the example on the `AsyncFileReader` trait documentation.
 
 Use `AsyncAvroWriter` for OCF files and `AsyncAvroStreamWriter` for SOE
 streams. Both accept Tokio `AsyncWrite` sinks and custom `AsyncFileWriter`
-implementations. Enable Tokio's `fs` feature to use `tokio::fs::File` in
-this example.
+implementations. Enable Tokio's `fs` and `io-util` features for this example.
 
 ```rust
 use arrow_array::RecordBatch;
 use arrow_avro::errors::AvroError;
 use arrow_avro::writer::{AsyncAvroWriter, WriterBuilder};
+use tokio::io::BufWriter;
 
 async fn write_file(batch: &RecordBatch) -> Result<(), AvroError> {
     let file = tokio::fs::File::create("output.avro").await?;
+    let sink = BufWriter::with_capacity(128 * 1024, file);
     let mut writer: AsyncAvroWriter<_> = WriterBuilder::new(batch.schema().as_ref().clone())
         .with_capacity(64 * 1024)
-        .build_async(file)
+        .build_async(sink)
         .await?;
     writer.write(batch).await?;
     writer.finish().await
@@ -150,8 +151,12 @@ async fn write_file(batch: &RecordBatch) -> Result<(), AvroError> {
 ```
 
 Each `write().await` sends one OCF block or a batch of SOE records to the
-sink. As with the synchronous writer, `with_capacity` sets the initial
-size of the OCF encoding buffer. It does not change block boundaries.
+sink. The OCF writer sends the block header, nonempty payload and sync
+marker separately. For file output, size Tokio's `BufWriter` to hold a
+typical block including its framing so it can combine these writes.
+
+`WriterBuilder::with_capacity` sets the initial size of the OCF encoding
+buffer before compression. It does not change block boundaries.
 The `with_row_capacity` hint applies only to the standalone `Encoder`.
 
 There is no pending batch for `flush().await` to send. It checks that the
@@ -165,7 +170,9 @@ Its `AsyncWrite` implementation copies data into upload buffers. To avoid
 this copy, implement `AsyncFileWriter` on a local wrapper and pass each
 owned `Bytes` chunk to `BufWriter::put`. Buffering many small chunks this
 way can increase memory use by retaining their backing allocations and
-per-chunk metadata.
+per-chunk metadata. For highly compressible data, a small Snappy payload
+can retain a buffer sized for the worst-case compressed output.
+`WriterBuilder::with_capacity` does not limit that allocation.
 
 The [async OpenDAL example](examples/async_opendal.rs) shows how to implement a custom sink.
 

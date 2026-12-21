@@ -273,9 +273,17 @@ pub struct AsyncWriter<W, F: AvroFormat> {
 /// Call [`AsyncWriter::finish`] to complete the sink.
 ///
 /// The sink receives the block header, nonempty payload and marker separately.
+/// For `tokio::fs::File`, a [`tokio::io::BufWriter`] can combine these writes.
+/// Size its buffer to fit a typical block, including the header and marker.
+///
 /// The payload keeps its original allocation, including any spare capacity,
 /// until the sink releases it. If the sink retains many small uncompressed
 /// blocks, group more rows per batch or reduce [`WriterBuilder::with_capacity`].
+/// For Snappy, even a small payload can retain a buffer sized for the
+/// worst-case compressed output. The encoding capacity hint does not limit
+/// this buffer.
+///
+/// [`tokio::io::BufWriter`]: https://docs.rs/tokio/latest/tokio/io/struct.BufWriter.html
 ///
 /// # Examples
 ///
