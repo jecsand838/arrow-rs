@@ -323,26 +323,43 @@ async fn cancelled_partial_soe_write_cannot_be_replayed() -> Result<(), AvroErro
 }
 
 #[tokio::test]
-async fn cancelled_ocf_block_cannot_be_replayed() -> Result<(), AvroError> {
+async fn cancelled_or_failed_ocf_block_cannot_be_replayed() -> Result<(), AvroError> {
     let batch = RecordBatch::try_from_iter([("id", create_array!(Int32, [1]) as ArrayRef)])?;
     let schema = batch.schema().as_ref().clone();
     let header_len = AsyncAvroWriter::new(Vec::new(), schema.clone())
         .await?
         .into_inner()
         .len();
-    // Leave room for the row count and byte count, so the payload write blocks.
-    let (sink, mut reader) = tokio::io::duplex(header_len + 2);
-    let mut writer = AsyncAvroWriter::new(sink, schema).await?;
-    assert!(writer.write(&batch).now_or_never().is_none());
 
-    let mut sent = vec![0; header_len + 2];
-    assert_eq!(reader.read(&mut sent).await?, sent.len());
-    assert_eq!(&sent[header_len..], &[2, 2]);
-    assert!(matches!(writer.write(&batch).now_or_never(), Some(Err(_))));
-    assert!(matches!(writer.flush().now_or_never(), Some(Err(_))));
-    assert!(matches!(writer.finish().now_or_never(), Some(Err(_))));
-    drop(writer);
-    assert_eq!(reader.read(&mut sent).await?, 0);
+    // Fill the stream just before the block header, payload, or sync marker.
+    for prefix in [&[][..], &[2, 2], &[2, 2, 2]] {
+        for cancel in [true, false] {
+            let (sink, mut reader) = tokio::io::duplex(header_len + prefix.len());
+            let mut writer = AsyncAvroWriter::new(sink, schema.clone()).await?;
+            let mut sent = vec![0; header_len + prefix.len()];
+            let reader = {
+                let mut write = std::pin::pin!(writer.write(&batch));
+                assert!(write.as_mut().now_or_never().is_none());
+                assert_eq!(reader.read(&mut sent).await?, sent.len());
+                assert_eq!(&sent[header_len..], prefix);
+                if cancel {
+                    Some(reader)
+                } else {
+                    drop(reader);
+                    assert!(matches!(write.await, Err(AvroError::IoError(_, _))));
+                    None
+                }
+            };
+
+            assert!(matches!(writer.write(&batch).now_or_never(), Some(Err(_))));
+            assert!(matches!(writer.flush().now_or_never(), Some(Err(_))));
+            assert!(matches!(writer.finish().now_or_never(), Some(Err(_))));
+            drop(writer);
+            if let Some(mut reader) = reader {
+                assert_eq!(reader.read(&mut sent).await?, 0);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -387,18 +404,9 @@ fn sink_futures_are_send() {
 }
 
 #[tokio::test]
-async fn sink_errors_are_terminal() -> Result<(), AvroError> {
+async fn completion_error_is_terminal() -> Result<(), AvroError> {
     let batch = record_batch!(("id", Int32, [1]))?;
     let schema = batch.schema().as_ref().clone();
-    let (sink, reader) = tokio::io::duplex(1024);
-    let mut writer = AsyncAvroWriter::new(sink, schema.clone()).await?;
-    drop(reader);
-    assert!(matches!(
-        writer.write(&batch).await,
-        Err(AvroError::IoError(_, _))
-    ));
-    assert!(writer.write(&batch).await.is_err());
-    assert!(writer.finish().await.is_err());
 
     struct FailingSink;
     impl AsyncFileWriter for FailingSink {
