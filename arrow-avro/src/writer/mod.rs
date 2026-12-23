@@ -721,18 +721,55 @@ impl<W: Write> Writer<W, AvroSoeFormat> {
     }
 }
 
+struct OcfBlock {
+    rows: usize,
+    payload: Vec<u8>,
+}
+
+impl OcfBlock {
+    fn write_header(&self, out: &mut impl Write) -> Result<(), AvroError> {
+        write_long(out, self.rows as i64)?;
+        write_long(out, self.payload.len() as i64)
+    }
+}
+
 impl<W: Write, F: AvroFormat> Writer<W, F> {
-    /// Serialize one [`RecordBatch`] to the output.
-    pub fn write(&mut self, batch: &RecordBatch) -> Result<(), AvroError> {
-        if batch.schema().fields() != self.schema.fields() {
+    fn validate_batch(&self, batch: &RecordBatch) -> Result<(), AvroError> {
+        if batch.schema_ref().fields() != self.schema.fields() {
             return Err(AvroError::SchemaError(
                 "Schema of RecordBatch differs from Writer schema".to_string(),
             ));
         }
-        match self.format.sync_marker() {
-            Some(&sync) => self.write_ocf_block(batch, &sync),
-            None => self.write_stream(batch),
-        }
+        Ok(())
+    }
+
+    fn encode_ocf_block(&self, batch: &RecordBatch) -> Result<OcfBlock, AvroError> {
+        let mut buf = Vec::with_capacity(self.capacity);
+        self.encoder.encode(&mut buf, batch)?;
+        let payload = match self.compression {
+            Some(codec) => codec.compress(&buf)?,
+            None => buf,
+        };
+        Ok(OcfBlock {
+            rows: batch.num_rows(),
+            payload,
+        })
+    }
+
+    /// Serialize one [`RecordBatch`] to the output.
+    pub fn write(&mut self, batch: &RecordBatch) -> Result<(), AvroError> {
+        self.validate_batch(batch)?;
+        let Some(&sync) = self.format.sync_marker() else {
+            return self.write_stream(batch);
+        };
+        let block = self.encode_ocf_block(batch)?;
+        block.write_header(&mut self.writer)?;
+        self.writer
+            .write_all(&block.payload)
+            .map_err(|e| AvroError::IoError(format!("Error writing Avro block: {e}"), e))?;
+        self.writer
+            .write_all(&sync)
+            .map_err(|e| AvroError::IoError(format!("Error writing Avro sync: {e}"), e))
     }
 
     /// A convenience method to write a slice of [`RecordBatch`].
@@ -755,24 +792,6 @@ impl<W: Write, F: AvroFormat> Writer<W, F> {
     /// Consume the writer, returning the underlying output object.
     pub fn into_inner(self) -> W {
         self.writer
-    }
-
-    fn write_ocf_block(&mut self, batch: &RecordBatch, sync: &[u8; 16]) -> Result<(), AvroError> {
-        let mut buf = Vec::<u8>::with_capacity(self.capacity);
-        self.encoder.encode(&mut buf, batch)?;
-        let encoded = match self.compression {
-            Some(codec) => codec.compress(&buf)?,
-            None => buf,
-        };
-        write_long(&mut self.writer, batch.num_rows() as i64)?;
-        write_long(&mut self.writer, encoded.len() as i64)?;
-        self.writer
-            .write_all(&encoded)
-            .map_err(|e| AvroError::IoError(format!("Error writing Avro block: {e}"), e))?;
-        self.writer
-            .write_all(sync)
-            .map_err(|e| AvroError::IoError(format!("Error writing Avro sync: {e}"), e))?;
-        Ok(())
     }
 
     fn write_stream(&mut self, batch: &RecordBatch) -> Result<(), AvroError> {

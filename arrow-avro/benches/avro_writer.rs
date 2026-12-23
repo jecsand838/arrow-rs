@@ -3,16 +3,53 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Benchmarks for `arrow-avro` Writer (Avro Object Container File)
+//!
+//! The `ocf_block` group times one batch on an immediately ready sink. Writer
+//! construction, the OCF file header and shutdown are outside the timed loop.
+//! Run both builds on each revision to check the sync path independently.
+//!
+//! ```sh
+//! cargo bench --locked -p arrow-avro --bench avro_writer -- ocf_block/sync
+//! cargo bench --locked -p arrow-avro --features async,snappy --bench avro_writer -- ocf_block
+//! ```
+//!
+//! # Profiling allocations and retained capacity
+//!
+//! Run the same inputs separately under an allocation profiler on a single thread.
+//! The file and allocation probes use `--no-default-features --features async,snappy`.
+//! Count allocations, reallocations and net live bytes around `write` only. Include
+//! these cases to distinguish framing overhead from spare payload capacity:
+//!
+//! * 1, 8 and 64 required Int32 values of 1, with default and exact capacity.
+//! * 1,048,576 required Int32 values of 1, uncompressed (1 MiB before framing).
+//! * 64 fixed16 values with default and 1 MiB initial capacity.
+//! * 65,536 identical fixed16 values with Snappy.
+//!
+//! For retention, discard the file header and move every chunk from one or eight
+//! consecutive writes into a preallocated queue. After `into_inner`, measure the
+//! live bytes released by clearing the queue, keeping its storage. This counts
+//! shared allocations once. Report the capacity of uniquely owned buffers separately
+//! from their encoded lengths. A block can span multiple chunks.
+//!
+//! Measure Tokio files separately, both direct and buffered. Sweep fixed16
+//! batches of 510–512 and 4,094–4,096 rows to cross the 8 and 64 KiB buffer
+//! boundaries. Drain the file header before timing and include `finish`.
+//! Alternate which revision runs first and compare the same buffer sizes.
 
 use arrow_array::{
     ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Decimal256Array, FixedSizeBinaryArray,
-    Float32Array, Float64Array, ListArray, PrimitiveArray, RecordBatch, StringArray, StructArray,
+    Float32Array, Float64Array, Int32Array, ListArray, PrimitiveArray, RecordBatch, StringArray,
+    StructArray,
     builder::{ListBuilder, StringBuilder},
     types::{Int32Type, Int64Type, IntervalMonthDayNanoType, TimestampMicrosecondType},
 };
 #[cfg(feature = "small_decimals")]
 use arrow_array::{Decimal32Array, Decimal64Array};
-use arrow_avro::writer::AvroWriter;
+#[cfg(feature = "snappy")]
+use arrow_avro::compression::CompressionCodec;
+#[cfg(feature = "async")]
+use arrow_avro::errors::AvroError;
+use arrow_avro::writer::{AvroWriter, WriterBuilder, format::AvroOcfFormat};
 use arrow_buffer::{Buffer, i256};
 use arrow_schema::{DataType, Field, IntervalUnit, Schema, TimeUnit, UnionFields, UnionMode};
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
@@ -21,7 +58,8 @@ use rand::{
     distr::uniform::{SampleRange, SampleUniform},
     rngs::StdRng,
 };
-use std::io::Cursor;
+use std::hint::black_box;
+use std::io::{self, Cursor, Write};
 use std::sync::Arc;
 use std::time::Duration;
 use std::{collections::HashMap, sync::LazyLock};
@@ -804,7 +842,96 @@ fn bench_writer_scenario(c: &mut Criterion, name: &str, data_sets: &[RecordBatch
     group.finish();
 }
 
+// Consume the same bytes on both paths without copying them into a second sink.
+struct Discard;
+
+impl Write for Discard {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        Ok(black_box(bytes).len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "async")]
+impl arrow_avro::writer::async_writer::AsyncFileWriter for Discard {
+    fn write(&mut self, bytes: bytes::Bytes) -> impl Future<Output = Result<(), AvroError>> + Send {
+        black_box(bytes.as_ref());
+        std::future::ready(Ok(()))
+    }
+
+    fn complete(&mut self) -> impl Future<Output = Result<(), AvroError>> + Send {
+        std::future::ready(Ok(()))
+    }
+}
+
+fn bench_ocf_blocks(c: &mut Criterion) {
+    let mut group = c.benchmark_group("ocf_block");
+    let mut bench = |name: &str, batch: &RecordBatch, codec: &str, compression| {
+        let rows = batch.num_rows();
+        let builder =
+            WriterBuilder::new(batch.schema_ref().as_ref().clone()).with_compression(compression);
+        let mut reference = builder
+            .clone()
+            .build::<_, AvroOcfFormat>(Vec::new())
+            .unwrap();
+        reference.write(batch).unwrap();
+        let file = reference.into_inner();
+        let header = arrow_avro::reader::read_header_info(file.as_slice()).unwrap();
+        group.throughput(Throughput::Bytes(file.len() as u64 - header.header_len()));
+
+        group.bench_function(format!("sync/{name}/{codec}/{rows}"), |b| {
+            let mut writer = builder.clone().build::<_, AvroOcfFormat>(Discard).unwrap();
+            b.iter(|| writer.write(batch).unwrap());
+        });
+        #[cfg(feature = "async")]
+        group.bench_function(format!("async/{name}/{codec}/{rows}"), |b| {
+            use futures::FutureExt;
+            // Discard is always ready, so a single poll needs no runtime.
+            let mut writer = builder
+                .clone()
+                .build_async::<_, AvroOcfFormat>(Discard)
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            b.iter(|| writer.write(batch).now_or_never().unwrap().unwrap());
+        });
+    };
+
+    for rows in [1, 8, 64] {
+        let values = Arc::new(Int32Array::from(vec![1; rows])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+        bench("int32", &batch, "plain", None);
+    }
+
+    for rows in [64, 65_536] {
+        let mut rng = rng_for(0x0CF, rows);
+        let strings = StringArray::from_iter((0..rows).map(|_| {
+            rng.random_bool(0.8)
+                .then(|| rand_ascii_string(&mut rng, 0, 128))
+        }));
+        for (name, array, nullable) in [
+            (
+                "fixed16",
+                Arc::new(make_fixed16_array(rows)) as ArrayRef,
+                false,
+            ),
+            ("utf8", Arc::new(strings) as ArrayRef, true),
+        ] {
+            let batch =
+                RecordBatch::try_from_iter_with_nullable([("value", array, nullable)]).unwrap();
+            bench(name, &batch, "plain", None);
+            #[cfg(feature = "snappy")]
+            bench(name, &batch, "snappy", Some(CompressionCodec::Snappy));
+        }
+    }
+    group.finish();
+}
+
 fn criterion_benches(c: &mut Criterion) {
+    bench_ocf_blocks(c);
     bench_writer_scenario(c, "write-Boolean", &BOOLEAN_DATA);
     bench_writer_scenario(c, "write-Int32", &INT32_DATA);
     bench_writer_scenario(c, "write-Int64", &INT64_DATA);

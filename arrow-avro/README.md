@@ -129,19 +129,21 @@ the example on the `AsyncFileReader` trait documentation.
 ### Async writing (`async` feature)
 
 On the `main` branch, `AsyncArrowWriter::try_new` writes an Object Container File
-to a Tokio writer. This example uses Tokio's `fs`, `macros` and `rt` features.
+to a Tokio writer. This example uses Tokio's `fs`, `io-util`, `macros` and `rt` features.
 
 ```rust
 use arrow_array::record_batch;
 use arrow_avro::errors::AvroError;
 use arrow_avro::writer::AsyncArrowWriter;
 use tokio::fs::File;
+use tokio::io::BufWriter;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), AvroError> {
     let batch = record_batch!(("id", Int64, [1, 2, 3]))?;
     let file = File::create_new("example.avro").await?;
-    let mut writer = AsyncArrowWriter::try_new(file, batch.schema()).await?;
+    let sink = BufWriter::with_capacity(64 * 1024, file);
+    let mut writer = AsyncArrowWriter::try_new(sink, batch.schema()).await?;
     writer.write(&batch).await?;
     writer.close().await
 }
@@ -151,6 +153,19 @@ Each `write` encodes one batch on the calling thread and waits for the sink to
 accept it. Call `flush` to drain a buffered stream between batches and `finish`
 or `close` to finalize the output. For Single Object Encoding, use
 `WriterBuilder::new(schema).build_async::<_, AvroSoeFormat>(sink).await?`.
+
+OCF sends the block header, nonempty payload and sync marker separately.
+For a Tokio file, size `BufWriter` to fit several typical **framed** blocks.
+An 8 KiB payload plus framing exceeds an 8 KiB buffer and may cause separate
+file writes. The 64 KiB buffer above can combine several such blocks.
+
+A custom sink can queue the original payload without copying it. Queuing
+also retains unused capacity. Even a one-byte uncompressed payload can hold
+the default 1 KiB allocation. For consistently small blocks, set
+`WriterBuilder::with_capacity` near the expected encoded size. This hint
+controls the encoding buffer, independently of the file buffer. Compressed
+payloads can also retain spare capacity, especially with highly compressible
+Snappy data.
 
 See [object storage](examples/async_object_store.rs) for a borrowed Tokio sink
 and [OpenDAL](examples/async_opendal.rs) for a custom
