@@ -5,12 +5,13 @@
 //! Write Avro files and streams to Tokio writers or custom [`AsyncFileWriter`] sinks.
 
 use super::format::{AvroFormat, AvroOcfFormat};
-use super::{Writer, WriterBuilder};
+use super::{OcfBlock, Writer, WriterBuilder};
 use crate::compression::CompressionCodec;
 use crate::errors::AvroError;
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
+use std::io::Cursor;
 use std::mem;
 use std::sync::Arc;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -32,7 +33,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 /// ```
 /// use arrow_array::record_batch;
 /// use arrow_avro::errors::AvroError;
-/// use arrow_avro::writer::AsyncArrowWriter;
+/// use arrow_avro::writer::{AsyncArrowWriter, WriterBuilder};
 /// use arrow_avro::writer::async_writer::AsyncFileWriter;
 /// use bytes::Bytes;
 ///
@@ -54,7 +55,11 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 /// # async fn main() -> Result<(), AvroError> {
 /// let batch = record_batch!(("id", Int32, [1, 2]))?;
 /// let mut chunks = Chunks::default();
-/// let mut writer = AsyncArrowWriter::try_new(&mut chunks, batch.schema()).await?;
+/// // Each of these two nullable integers takes two bytes.
+/// let mut writer: AsyncArrowWriter<_> = WriterBuilder::new(batch.schema_ref().as_ref().clone())
+///     .with_capacity(4)
+///     .build_async(&mut chunks)
+///     .await?;
 /// writer.write(&batch).await?;
 /// writer.flush().await?;
 /// let len = writer.bytes_written();
@@ -65,6 +70,9 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 /// ```
 pub trait AsyncFileWriter: Send {
     /// Accept all of `bytes` in order, possibly buffering them for later delivery.
+    ///
+    /// A single OCF block can span several calls. A sink that queues chunks
+    /// also retains any spare capacity in their backing buffers.
     fn write(&mut self, bytes: Bytes) -> impl Future<Output = Result<(), AvroError>> + Send;
 
     /// Flush pending output while keeping the sink open for more writes.
@@ -107,8 +115,15 @@ impl<T: AsyncWrite + Unpin + Send> AsyncFileWriter for T {
 /// Single Object Encoding (SOE).
 ///
 /// Encoding and compression run on the calling thread. Each [`Self::write`]
-/// stages one batch in memory and waits for the sink to accept it. For OCF,
-/// the encoded or compressed block is copied into the framed output buffer.
+/// waits for the sink to accept one batch. For OCF the writer sends the block
+/// header, nonempty payload and sync marker separately. The sink receives the
+/// original encoded or compressed payload allocation, including spare capacity.
+/// For files, use a [`tokio::io::BufWriter`] large enough for several typical
+/// blocks, including framing. A payload as large as the buffer can bypass it.
+///
+/// Sinks that queue small uncompressed blocks can reduce retained memory by
+/// setting [`WriterBuilder::with_capacity`] near the encoded block size.
+/// Compression uses a separate buffer that may also retain spare capacity.
 ///
 /// Counters track accepted output and saturate at [`u64::MAX`].
 ///
@@ -147,6 +162,7 @@ impl<T: AsyncWrite + Unpin + Send> AsyncFileWriter for T {
 pub struct AsyncArrowWriter<W, F: AvroFormat = AvroOcfFormat> {
     sync_writer: Writer<Vec<u8>, F>,
     async_writer: W,
+    sync_marker: Bytes,
     state: State,
     bytes_written: u64,
     rows_written: u64,
@@ -241,6 +257,7 @@ impl WriterBuilder {
         Ok(AsyncArrowWriter {
             sync_writer,
             async_writer: writer,
+            sync_marker: Bytes::new(),
             state: State::Open,
             bytes_written,
             rows_written: 0,
@@ -268,8 +285,8 @@ impl<W: AsyncFileWriter> AsyncArrowWriter<W> {
 impl<W: AsyncFileWriter, F: AvroFormat> AsyncArrowWriter<W, F> {
     /// Return the bytes accepted by the sink, including the header and framing.
     ///
-    /// Buffered bytes count immediately. Partial output from failed or cancelled
-    /// writes is excluded.
+    /// The file header counts at construction. Each batch counts only after
+    /// the sink accepts all its chunks, even if the sink buffers them.
     pub fn bytes_written(&self) -> u64 {
         self.bytes_written
     }
@@ -291,23 +308,55 @@ impl<W: AsyncFileWriter, F: AvroFormat> AsyncArrowWriter<W, F> {
     pub async fn write(&mut self, batch: &RecordBatch) -> Result<(), AvroError> {
         self.ensure_open()?;
 
-        // Take the buffer even on error, as an SOE record may be partially encoded.
-        let result = self.sync_writer.write(batch);
-        let buffer = mem::take(&mut self.sync_writer.writer);
-        result?;
-
-        if !buffer.is_empty() {
-            let len = buffer.len() as u64;
-            self.state = State::Failed;
-            self.async_writer.write(buffer.into()).await?;
-            self.state = State::Open;
-            self.bytes_written = self.bytes_written.saturating_add(len);
-        }
-        self.rows_written = self.rows_written.saturating_add(batch.num_rows() as u64);
-        if self.sync_writer.format.sync_marker().is_some() {
+        self.sync_writer.validate_batch(batch)?;
+        let written = if let Some(&sync) = self.sync_writer.format.sync_marker() {
+            let block = self.sync_writer.encode_ocf_block(batch)?;
+            let len = self.write_ocf_block(block, sync).await?;
             self.blocks_written = self.blocks_written.saturating_add(1);
-        }
+            len
+        } else {
+            // Take the buffer even on error, as an SOE record may be partially encoded.
+            let result = self.sync_writer.write_stream(batch);
+            let buffer = mem::take(&mut self.sync_writer.writer);
+            result?;
+            let len = buffer.len();
+            if len != 0 {
+                self.state = State::Failed;
+                self.async_writer.write(buffer.into()).await?;
+            }
+            len
+        };
+        self.state = State::Open;
+        self.bytes_written = self.bytes_written.saturating_add(written as u64);
+        self.rows_written = self.rows_written.saturating_add(batch.num_rows() as u64);
         Ok(())
+    }
+
+    async fn write_ocf_block(
+        &mut self,
+        block: OcfBlock,
+        sync: [u8; 16],
+    ) -> Result<usize, AvroError> {
+        // Two Avro longs take at most ten bytes each.
+        let mut header = Cursor::new([0; 20]);
+        block.write_header(&mut header)?;
+        let header = Bytes::copy_from_slice(&header.get_ref()[..header.position() as usize]);
+        let len = header.len() + block.payload.len() + sync.len();
+        // Release unused capacity for empty payloads before waiting on the sink.
+        let payload = (!block.payload.is_empty()).then_some(block.payload);
+
+        // Share one marker allocation across blocks, even if the sink retains them.
+        if self.sync_marker.as_ref() != sync {
+            self.sync_marker = Bytes::from_owner(sync);
+        }
+
+        self.state = State::Failed;
+        self.async_writer.write(header).await?;
+        if let Some(payload) = payload {
+            self.async_writer.write(payload.into()).await?;
+        }
+        self.async_writer.write(self.sync_marker.clone()).await?;
+        Ok(len)
     }
 
     /// Flush buffered output and keep the writer open for more batches.
@@ -383,9 +432,8 @@ mod tests {
     use crate::reader::{AsyncAvroFileReader, ReaderBuilder, read_header_info};
     use crate::schema::{FingerprintStrategy, SCHEMA_METADATA_KEY};
     use crate::writer::format::{AvroBinaryFormat, AvroSoeFormat};
-    use arrow_array::record_batch;
+    use arrow_array::{ArrayRef, Int32Array, record_batch};
     use futures::{FutureExt, TryStreamExt};
-    use std::io::Cursor;
     use tokio::io::{AsyncReadExt, BufWriter, duplex};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,8 +522,63 @@ mod tests {
         check(assert_send(stream).await?, &batch).await
     }
 
+    #[derive(Default)]
+    struct Chunks(Vec<Bytes>);
+
+    impl AsyncFileWriter for Chunks {
+        fn write(&mut self, bytes: Bytes) -> impl Future<Output = Result<(), AvroError>> + Send {
+            self.0.push(bytes);
+            std::future::ready(Ok(()))
+        }
+
+        fn complete(&mut self) -> impl Future<Output = Result<(), AvroError>> + Send {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn ocf_transfers_the_prepared_payload() -> Result<(), AvroError> {
+        let batch = record_batch!(("id", Int32, [1, 2]))?;
+        for (codec, hint) in [
+            (None, 4),
+            (None, 1 << 20),
+            #[cfg(feature = "snappy")]
+            (Some(CompressionCodec::Snappy), 1 << 20),
+        ] {
+            let mut writer = WriterBuilder::new(batch.schema_ref().as_ref().clone())
+                .with_capacity(hint)
+                .with_compression(codec)
+                .build_async::<_, AvroOcfFormat>(Chunks::default())
+                .await?;
+            writer.write(&batch).await?;
+            let sync = *writer.sync_writer.format.sync_marker().unwrap();
+            let block = writer.sync_writer.encode_ocf_block(&batch)?;
+            let (ptr, len) = (block.payload.as_ptr(), block.payload.len());
+            let capacity = block.payload.capacity();
+            assert_ne!(len, 0);
+            writer.write_ocf_block(block, sync).await?;
+            let [_, _, first, first_marker, _, second, second_marker]: [Bytes; 7] =
+                writer.into_inner().0.try_into().unwrap();
+            assert_eq!(first_marker.as_ptr(), second_marker.as_ptr());
+            assert_eq!(first, second);
+            assert_eq!(Vec::from(first).capacity(), capacity);
+            assert_eq!((second.as_ptr(), second.len()), (ptr, len));
+            assert_eq!(Vec::from(second).capacity(), capacity);
+            if codec.is_none() {
+                assert_eq!(capacity, hint);
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn ocf_round_trip() -> Result<(), AvroError> {
+        fn block(file: &[u8]) -> Result<&[u8], AvroError> {
+            let header = read_header_info(file)?;
+            let data = &file[header.header_len() as usize..];
+            Ok(data.strip_suffix(&header.sync()).unwrap())
+        }
+
         let batch = record_batch!(("id", Int32, [Some(1), None, Some(3)]))?;
         for (codec, enabled) in [
             (None, true),
@@ -486,9 +589,11 @@ mod tests {
             (Some(CompressionCodec::Xz), cfg!(feature = "xz")),
         ] {
             let mut sink = Sink::default();
-            let result = WriterBuilder::new(batch.schema_ref().as_ref().clone())
+            let builder = WriterBuilder::new(batch.schema_ref().as_ref().clone())
                 .with_capacity(1)
-                .with_compression(codec)
+                .with_compression(codec);
+            let result = builder
+                .clone()
                 .build_async::<_, AvroOcfFormat>(&mut sink)
                 .await;
             if !enabled {
@@ -507,12 +612,16 @@ mod tests {
             let size = writer.bytes_written();
             assert_eq!((writer.rows_written(), writer.blocks_written()), (3, 1));
             writer.close().await?;
-            assert_eq!(sink.calls, [Write, Write, Complete]);
+            assert_eq!(sink.calls, [Write, Write, Write, Write, Complete]);
             assert_eq!(size, sink.bytes.len() as u64);
             let header = read_header_info(&sink.bytes[..])?;
             assert_eq!(header.header_len(), header_len);
             assert_eq!(header.compression()?, codec);
-            assert!(sink.bytes.ends_with(&header.sync()));
+
+            let mut sync = builder.clone().build::<_, AvroOcfFormat>(Vec::new())?;
+            sync.write(&batch)?;
+            let reference = sync.into_inner();
+            assert_eq!(block(&sink.bytes)?, block(&reference)?, "{codec:?}");
 
             let mut reader = ReaderBuilder::new().build(&sink.bytes[..])?;
             assert_eq!(reader.next().unwrap()?, batch);
@@ -522,7 +631,59 @@ mod tests {
                 .await?;
             assert_eq!(reader.try_next().await?.unwrap(), batch);
             assert!(reader.try_next().await?.is_none());
+
+            // Compression can produce a nonempty payload even for zero rows.
+            let empty = batch.slice(0, 0);
+            let mut sync = builder.clone().build::<_, AvroOcfFormat>(Vec::new())?;
+            sync.write(&empty)?;
+            let reference = sync.into_inner();
+            let mut writer = builder.build_async::<_, AvroOcfFormat>(Vec::new()).await?;
+            writer.write(&empty).await?;
+            assert_eq!((writer.rows_written(), writer.blocks_written()), (0, 1));
+            let bytes = writer.into_inner();
+            assert_eq!(block(&bytes)?, block(&reference)?, "{codec:?}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ocf_long_boundaries() -> Result<(), AvroError> {
+        let ids = Arc::new(Int32Array::from(vec![1; 8192])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("id", ids)])?;
+        let mut writer = WriterBuilder::new(batch.schema_ref().as_ref().clone())
+            .with_capacity(0)
+            .build_async::<_, AvroOcfFormat>(BufWriter::with_capacity(64 * 1024, Vec::new()))
+            .await?;
+        // Each required int encodes as one byte, so both longs have the same value.
+        let cases = [
+            (63, &[126][..]),
+            (64, &[128, 1]),
+            (8191, &[254, 127]),
+            (8192, &[128, 128, 1]),
+        ];
+        for (rows, _) in cases {
+            writer.write(&batch.slice(0, rows)).await?;
+        }
+        assert_eq!(writer.blocks_written(), 4);
+        let size = writer.bytes_written();
+        // The buffer fits all four framed blocks, including the 8 KiB payload.
+        let sink = writer.into_inner();
+        assert!(sink.get_ref().is_empty());
+        let bytes = sink.buffer();
+        assert_eq!(size, bytes.len() as u64);
+        let header = read_header_info(bytes)?;
+        let mut blocks = &bytes[header.header_len() as usize..];
+        for (rows, long) in cases {
+            blocks = blocks
+                .strip_prefix(long)
+                .unwrap()
+                .strip_prefix(long)
+                .unwrap();
+            let (payload, rest) = blocks.split_at(rows);
+            assert!(payload.iter().all(|&b| b == 2));
+            blocks = rest.strip_prefix(&header.sync()).unwrap();
+        }
+        assert!(blocks.is_empty());
         Ok(())
     }
 
@@ -593,7 +754,7 @@ mod tests {
         assert_eq!(size, start + 36);
         assert_eq!((writer.rows_written(), writer.blocks_written()), (2, 2));
 
-        assert_eq!(writer.into_inner().calls, [Write, Write, Write]);
+        assert_eq!(writer.into_inner().calls, [Write; 5]);
         let header = read_header_info(&sink.bytes[..])?;
         let blocks = &sink.bytes[header.header_len() as usize..];
         // Each block has two Avro longs (row count and payload length), then its marker.
@@ -694,7 +855,9 @@ mod tests {
         assert_eq!((writer.rows_written(), writer.blocks_written()), (3, 3));
         assert_eq!(writer.bytes_written(), size);
         writer.close().await?;
-        assert_eq!(sink.calls, [Write, Write, Write, Flush, Write, Complete]);
+        // File header and two complete blocks, then one more block after the flush.
+        assert_eq!(sink.calls[..7], [Write; 7]);
+        assert_eq!(sink.calls[7..], [Flush, Write, Write, Write, Complete]);
         assert_eq!(sink.bytes.len() as u64, size);
         Ok(())
     }
@@ -759,17 +922,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_soe_write_is_terminal() -> Result<(), AvroError> {
+        let batch = record_batch!(("id", Int32, [1]))?;
+        let mut sink = Sink {
+            interrupt_at: Some(1),
+            pending: true,
+            ..Default::default()
+        };
+        let mut writer = WriterBuilder::new(batch.schema_ref().as_ref().clone())
+            .build_async::<_, AvroSoeFormat>(&mut sink)
+            .await?;
+        assert!(writer.write(&batch).now_or_never().is_none());
+        assert_eq!((writer.bytes_written(), writer.rows_written()), (0, 0));
+        assert!(writer.write(&batch).await.is_err());
+        assert!(writer.finish().await.is_err());
+        assert_eq!(sink.calls, [Write]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn interrupted_sink_operations_are_terminal() -> Result<(), AvroError> {
         let batch = record_batch!(("id", Int32, [1]))?;
-        for operation in [Write, Flush, Complete] {
+        // After four calls the first block is complete. The next block has a
+        // two-byte header, a two-byte nullable int and a 16-byte sync marker.
+        for (operation, interrupt_at, extra_bytes) in [
+            (Write, 5, 1), // block header
+            (Write, 6, 3), // payload
+            (Write, 7, 5), // sync marker
+            (Flush, 5, 0),
+            (Complete, 5, 0),
+        ] {
             for pending in [true, false] {
                 let mut sink = Sink {
-                    interrupt_at: Some(3),
+                    interrupt_at: Some(interrupt_at),
                     pending,
                     ..Default::default()
                 };
                 let mut writer = AsyncArrowWriter::try_new(&mut sink, batch.schema()).await?;
-                writer.write(&batch).await?;
+                writer.write(&batch).now_or_never().unwrap()?;
                 let size = writer.bytes_written();
                 let result = match operation {
                     Write => writer.write(&batch).now_or_never(),
@@ -787,11 +977,9 @@ mod tests {
                 assert_eq!((writer.rows_written(), writer.blocks_written()), (1, 1));
                 assert_eq!(writer.bytes_written(), size);
                 let sink = writer.into_inner();
-                assert_eq!(sink.calls, [Write, Write, operation]);
-                assert_eq!(
-                    sink.bytes.len() as u64,
-                    size + u64::from(operation == Write)
-                );
+                assert_eq!(sink.calls.len(), interrupt_at);
+                assert_eq!(sink.calls.last(), Some(&operation));
+                assert_eq!(sink.bytes.len() as u64, size + extra_bytes);
             }
         }
         Ok(())
